@@ -2507,6 +2507,46 @@ is safe, and adding its row here. Each switch's per-300 report shows the value i
   of dropping queued video as late. `[movie] resume` reports the applied shift, next PTS and cumulative dropped
   frames. Guest/host monotonic clocks themselves continue; the existing realtime frame-step producer rejects
   intervals over 250 ms and resets its five-frame history rather than feeding the background interval into physics.
+  The game's own display also supplies an independent sleep facet (#9), even when Android leaves the
+  activity resumed. `GameDisplaySleep` observes `DisplayManager` on the UI thread from creation (after
+  native loading) through destruction. OFF, DOZE, DOZE_SUSPEND and ON_SUSPEND pause after 250 ms stable;
+  ON and VR wake after the same debounce. UNKNOWN cancels a pending change and retains a confirmed state
+  only on the same valid owner. Configuration, resume, decor layout/reattachment and display callbacks
+  resample the current owner and re-key debounce by display ID. Removal or an UNKNOWN new owner clears
+  stale authority from the previous panel. Refresh notifications do not postpone a pending stable state.
+  Lifecycle, single-display focus and display sleep are ORed: only clearing all three resumes.
+  Sleep withdraws the Java refresh preference and pauses feedback/startup UI; wake restores them only
+  while resumed. It requests the same asynchronous save-mirror flush as stop, once per sleep/stop
+  interval, and enqueues session background metadata. The save watcher keeps late committed generations
+  urgent until gameplay resumes (busy retries still wait); unchanged generations are not copied twice.
+  Pending saves may still finish. This is not an autosave or process-survival guarantee.
+  Global SCREEN_OFF/SCREEN_ON broadcasts and `PowerManager.isInteractive()` describe global power/
+  interaction, not which panel hosts gameplay. They deliberately do not override an ON game display
+  on a dual-screen handheld. Turning off only the companion panel does not pause gameplay; companion
+  Presentation/cover lifecycle and focus recovery are unchanged. A built-in owner temporarily bypasses
+  this facet if a currently ON, valid, public external display is advertised in DISPLAY_CATEGORY_PRESENTATION.
+  The built-in primary display and companion pair are excluded using the existing DisplayClass product
+  metadata/PNP policy. An external owner always follows its own state, even with other outputs connected.
+  Android exposes candidate displays, not whether they actually show/mirror this game: this conservative
+  rule also bypasses for an unrelated awake public virtual/external output. Private, off, suspended and
+  unadvertised outputs do not qualify; hidden vendor mirrors cannot be detected, and misleading/missing
+  product metadata can misclassify a panel; a metadata-less default owner is presumed internal, whereas
+  explicit external product info wins. An explicitly external default output can qualify for another
+  built-in owner; an available external output also clears a confirmed same-owner sleep during UNKNOWN.
+  Exact `TOTK_PAUSE_ON_DISPLAY_OFF=0` in `totk.env`, then restart, disables only the display facet
+  (no observer registration); unset/other values keep it on. The startup
+  log records the raw request, enabled state and external-output rule. See developer settings.
+  Effective decisions are also logged once per owner/output/reason change as `[totk-app] display-sleep
+  decision=... owner=... external=... facet-paused=... game-paused=...` in the native log.
+  Connection alone or VR does not qualify an output; sleeping/unplugging the last ON candidate lets an
+  OFF owner's pause apply after debounce. An idle external output still reporting ON may still bypass;
+  this is now explicitly logged, not proof of actual mirrored content.
+  Vendor sleep reporting neither lifecycle pause nor an off/dozing game display is not covered. No new
+  wake lock, service, importance binding or permission is added. Charging/ADB `stayon` may prevent automatic
+  display sleep; a real power-key display-state transition still decides. KEEP_SCREEN_ON is only a window
+  idle-timeout request.
+  Pausing retains the game in memory; Android can still kill it. Save flush never blocks the UI, and
+  existing ordinary-pause clock, frame-step reset and audio pause/flush/prefill paths are reused unchanged.
 - **Save signals.** `fs_host.c` creates `<private>/state/save-busy` on the first change to save data and, on the
   `Commit` that completes it with every fsync successful, removes it and rewrites `state/save-generation` (counter,
   tmp+rename). The game-process `SaveMirror.Watcher` polls it (1 s), waits 3 s and for `save-busy` to be gone, then
@@ -4262,10 +4302,72 @@ moving-picture quality. Host emulation/graph identity cannot establish those res
 
 ## Frame rate
 
-The app runs the game's shipping frame controller: a steady 30 fps (`TOTK_FPS60=0` by default). The 60 FPS patch the
-Mac build uses lets the controller drop to one display tick whenever a frame's work fits it; a handheld that can't hold
-60 then only renders a few surplus frames. On the AYN Thor that was 31.8 fps at 4.94 W against 30.0 fps at 4.81 W.
-`TOTK_FPS60=1` in `totk.env` turns the patch on.
+Without menu settings, the runtime defaults to the game's shipping 30 fps controller (`TOTK_FPS60=0`). The menu's
+native **30 fps** choice uses an own-clock producer on the Duo's Snapdragon 7 Gen 4 class
+(`CQ7790S`, `CQ7790M`, `SM7750`) and Thor's Snapdragon 8 Gen 2 class (`QCS8550`, `QCM8550`, `SM8550`),
+with frame generation off. Elite and unknown SoCs retain main's exact 30 fps bytes and selectable latency.
+There is no new preference, preset or device recommendation.
+This is not the separate 60 fps landing policy.
+
+The shared native30 block is exactly:
+
+```ini
+TOTK_FPS60=1
+TOTK_REALTIME=1
+TOTK_UNCAPPED=1
+TOTK_UNCAPPED_HZ=30
+TOTK_UNCAPPED_INTERVAL=1
+TOTK_ACQUIRE_CLOCK=0
+TOTK_PACE=0
+TOTK_FPS_AUTO=0
+TOTK_PRESENT_SLOTS=1
+TOTK_ACQUIRE_SLACK=0
+```
+
+Thor alone appends `TOTK_UNCAPPED_DISPLAY_LOCK=1` to this block. Duo's bytes remain unchanged:
+its separate display-lock p99 gate did not pass. No other frame-rate or frame-generation block gains the line.
+
+Here FPS60 only admits the existing own-clock path: one producer tick is **33.3 ms**, not one 16.7 ms panel refresh.
+It overrides the game's ordinary interval-2/interval-3 choices with one own-clock tick, removing the controller's
+interval-3 (~50 ms) holds without raising the 30 fps cap. Fixed present slots map that requested 33.3 ms duration
+to two refreshes on a 60 Hz display, limiting producer/panel phase slips. They do not guarantee deadlines or
+panel scanout. Realtime preserves normal game speed; scripted-camera safety remains in force. Acquire-clock,
+adaptive fps and competing pacing are off. Latency is locked with **Fixed for 30 fps**, and generic FPS60=0 and
+selectable-latency lines are not also emitted. The stored latency choice returns at a selectable rate.
+Frame generation retains its separate locked real30 block unchanged; 40/60/Unlimited transitions remove and
+restore this block rather than accumulating settings. Explicit developer `totk.env` overrides still win.
+
+`TOTK_UNCAPPED_DISPLAY_LOCK=1` (runtime default `0`; menu-enabled only for Thor native30) is read once at first live present, after Android loads launch settings,
+and logged as `[totk-display-lock]` (never from the pre-settings NVN constructor). It adjusts only the Android own-clock
+producer with fixed slots (`1`), or auto40 while observed120Hz slots are active; queued slot durations stay unchanged.
+After trusted Choreographer/present-fence calibration, use `n=max(1,round(target/refresh))` only if
+`abs(target-n*refresh)<=3%*(n*refresh)`; otherwise keep the requested period and log `not locked: target ...`.
+This admits fractional-rate30fps/60Hz and40fps/120Hz, but never changes40fps on60/90Hz into another frame rate.
+For admitted clocks use `n*refresh-max(0.3%,0.1ms)`; the margin gains one60Hz refresh in about167 frames at30fps.
+Warm-up, invalid clocks,
+slots0/Unlimited, deterministic/interpolated/capped modes and active cutscene floors retain their existing period.
+The producer reads one coherent atomic period/trust/epoch snapshot, without taking the display mutex or waiting.
+An in-progress publication falls back for that query; auto40 retains its two-refresh callback-freshness check.
+Period changes are logged; same-mode increases slew by at most0.1ms/second, decreases clamp immediately below the new
+slot ceiling, and refresh epochs restart calibration. Realtime game steps are untouched. Compare slot-late counts and
+fence cadence in matched restart quartets. Developer `TOTK_UNCAPPED_DISPLAY_LOCK=0` in `totk.env` overrides the menu.
+
+**Evidence:** the Duo's Light30 Hateno restart quartet on published 1.1.0 reduced >50 ms frames per 300-frame
+window from **3.05 to 0.12**, p95 from **49.9 to 39.3 ms**, and p99 from **55.5 to 46.6 ms**, with fps unchanged
+at about 30. The ~33 ms framework-fence cadence share rose **97.7% to 99.3%**; ~16.7 ms share was **0.29%**.
+HUD clock was normal and pictures/smokes were clean. Percentiles are window maxima, not pooled frame percentiles;
+fence bins are delivered proxies, not panel scanout. Source: `.scratch/perf/one-tick30/duo/report.md`;
+product landing/probes/APK: `.scratch/perf/one-tick30/landing.md`.
+**Thor:** fixed own-clock30 without display locking failed the cadence rule: ~16.7 ms holds reached **6.0%**
+(limit **2%**), and ~33 ms holds fell **98.9% → 87.7%** (`.scratch/perf/one-tick30/thor/report.md`).
+The display-locked R2 quartet versus native30 subsequently **passed**: B short holds **0.1889% / 0.0611%**,
+pooled ~33 ms share **99.8083% → 99.7083%**, all primary production metrics **SAME**, zero late reservations
+and zero interior-standing period changes. Native-clock HUD smoke passed, with the documented pre-existing
+first-open inventory-preview delay retained. Source: `.scratch/perf/display-locked-clock/thor/report.md`.
+This is finite Hateno no-regression evidence, not a performance win or input-latency/scanout guarantee.
+R4 preserves the admitted30 arithmetic but adds atomic publication; the rebuilt menu-rollout APK still needs
+its own menu/standing/HUD smoke. Duo gains no display lock because its required p99 gate did not pass.
+Elite and unknown chips retain their prior policy; 40fps display-lock qualification remains separate.
 
 The menu's **Frame rate** choices are **30 / 40 / 60 fps / Unlimited**; no preset or device recommendation changes.
 **40 fps** is a real-game-update cap, not frame generation, and keeps measured `TOTK_REALTIME=1` game speed.
@@ -4525,6 +4627,13 @@ known native waits, not the sum of all hint threads' CPU time.
 configured period; `80` gives 13.333 ms at native60 or 26.667 ms at real30. It never follows a controller slowdown.
 Live changes apply at the next presented frame, before reporting, and clear the load-hint streak. Invalid launch
 values log and retain 90. Compare fps/p95, GPU clocks and sustained temperature/power against the 90-percent control.
+
+`TOTK_ADPF_PRODUCER_PERIOD` (default on, launch only; `=0` restores the native period) makes the span target follow a
+configured producer ceiling below 60 Hz (`TOTK_UNCAPPED=1` with `TOTK_UNCAPPED_HZ=30..59`): at the 40 fps choice the
+target becomes 22.5 ms (90 % of 25 ms) instead of the native60 15 ms, which asked for clocks a 60 fps frame would need.
+It needs `TOTK_FPS60=1` without frame generation; the start-up line `[totk-perf] TOTK_ADPF_PRODUCER_PERIOD=` names it.
+Measured at 40 fps with gpu_feed on (restart quartets, 600 s Hateno standing): Odin USB power −0.45 W, CPU/GPU peaks
+−1.6/−1.75 °C, p95 31.0 → 28.6 ms, fps 40.0 in both arms; Thor unchanged (its GPU already sits at the clock cap).
 
 ### FPS60 controller, fallback and diagnostics (1.4.3)
 

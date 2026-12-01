@@ -53,10 +53,10 @@ both processes without a SharedPreferences cache. They contain no URL; changing 
 | Menu option | Value | `settings.env` lines |
 |---|---|---|
 | Game data location | SD card or chosen folder | `TOTK_DATA_DIR=<path>` (first line; absent for internal storage) |
-| Frame rate | 30 fps / 40 fps / 60 fps | 30: `TOTK_FPS60=0`; 60: `TOTK_FPS60=1` plus `TOTK_GPU_TIME=hardware`. 40: `TOTK_FPS60=1`, `TOTK_UNCAPPED=1`, `TOTK_UNCAPPED_HZ=40`, `TOTK_UNCAPPED_INTERVAL=1`, `TOTK_REALTIME=1`, `TOTK_FRAME_LAG=0`, `TOTK_FPS_AUTO=0`, `TOTK_PACE=0`, `TOTK_PRESENT_SLOTS=auto`, `TOTK_ACQUIRE_SLACK=0`, `TOTK_ACQUIRE_CLOCK=0`, `TOTK_FRAME_RATE_HINT=1`, `TOTK_FRAME_RATE_HINT_HZ=120` ([pacing and qualification](../games/totk/android/APP.md#frame-rate)) |
+| Frame rate | 30 fps / 40 fps / 60 fps / Unlimited | 30 on Duo's Snapdragon 7 Gen 4 and Thor's Snapdragon 8 Gen 2 classes (frame generation off): `TOTK_FPS60=1`, `TOTK_REALTIME=1`, `TOTK_UNCAPPED=1`, `TOTK_UNCAPPED_HZ=30`, `TOTK_UNCAPPED_INTERVAL=1`, `TOTK_ACQUIRE_CLOCK=0`, `TOTK_PACE=0`, `TOTK_FPS_AUTO=0`, `TOTK_PRESENT_SLOTS=1`, `TOTK_ACQUIRE_SLACK=0`. Thor alone adds `TOTK_UNCAPPED_DISPLAY_LOCK=1`; Duo's block is unchanged. Elite and unknown SoCs retain main's `TOTK_FPS60=0` and selectable latency at 30. 60 remains `TOTK_FPS60=1` plus `TOTK_GPU_TIME=hardware` (Elite hysteresis/lag unchanged). 40: `TOTK_FPS60=1`, `TOTK_UNCAPPED=1`, `TOTK_UNCAPPED_HZ=40`, `TOTK_UNCAPPED_INTERVAL=1`, `TOTK_REALTIME=1`, `TOTK_FRAME_LAG=0`, `TOTK_FPS_AUTO=0`, `TOTK_PACE=0`, `TOTK_PRESENT_SLOTS=auto`, `TOTK_ACQUIRE_SLACK=0`, `TOTK_ACQUIRE_CLOCK=0`, `TOTK_FRAME_RATE_HINT=1`, `TOTK_FRAME_RATE_HINT_HZ=120`. Unlimited uses the existing 120 Hz producer ceiling with slots off and the maximum-refresh hint ([pacing and qualification](../games/totk/android/APP.md#frame-rate)). |
 | Frame generation | Interpolation | the locked timing block instead of the frame-rate and latency lines: `TOTK_FPS60=0`, `TOTK_FRAMEGEN=locked`, `TOTK_REALTIME=1`, `TOTK_FRAME_LAG=0`, `TOTK_FPS_AUTO=0`, `DM_PRESENT_HZ=60`, `DM_PRESENT_INTERVAL=game`, `TOTK_PRESENT_SLOTS=1`, `TOTK_VK_PRESENT=ahb`, `TOTK_ACQUIRE_SLACK=0`, `TOTK_ACQUIRE_CLOCK=0`, `TOTK_PACE=0`, `TOTK_ASYNC_REPLAY=0` |
 | Render resolution | 1280 × 720, 1152 × 648, 960 × 540 | `TOTK_RENDER_RES=1280x720` (etc.; absent for *Game default*) |
-| Latency | Responsive / Balanced / Smoothest | `TOTK_ACQUIRE_SLACK=0` / `1` / `2` (fixed to `0` at 40 fps; part of the locked block with frame generation) |
+| Latency | Responsive / Balanced / Smoothest | `TOTK_ACQUIRE_SLACK=0` / `1` / `2` when selectable; fixed to `0` for Snapdragon 7 Gen 4/8 Gen 2-class 30 (“Fixed for 30 fps”), 40, Unlimited, and the separate frame-generation block. Stored latency is retained for selectable modes. |
 | Upscaler | Off / FSR 1 / Snapdragon GSR | `TOTK_POST_SCALE=off` / `fsr` / `sgsr` |
 | Sharpness (FSR 1) | 0–100 | `TOTK_POST_SHARPNESS=<value / 100>` (20 → `0.2`) |
 | Sharpness (Snapdragon GSR) | 0–100 | `TOTK_POST_SGSR_SHARPNESS=<value × 4 / 100>` (50 → `2.0`) |
@@ -72,6 +72,16 @@ both processes without a SharedPreferences cache. They contain no URL; changing 
 | Rumble | Off / 25 / 50 / 75 / 100 / 150 / 200 / 300 / 400 % | `TOTK_RUMBLE=0`, or `TOTK_RUMBLE=1` + `TOTK_RUMBLE_GAIN=0.25`…`4.0` |
 | Motion controls | On / Off | `TOTK_GYRO=1` / `0` |
 | Game language | Device language / a language | `TOTK_LOCALE=<device's first language tag>` / `TOTK_LANG=<code>` (`en-US`, `ja`, `de`, `fr`, `es`, `it`, `nl`, `ru`, `ko`, `zh-Hans`, `zh-Hant`, `pt-BR`) |
+
+Thor's fixed own-clock30 without a display lock failed cadence (~16.7 ms holds 6.0%; limit 2%):
+`.scratch/perf/one-tick30/thor/report.md`. Its later display-locked R2 quartet passed against native30,
+with all primary metrics SAME and B short holds 0.1889% / 0.0611%; normal HUD clock, retaining the known
+first-open inventory-preview exception (`.scratch/perf/display-locked-clock/thor/report.md`).
+Duo's separate display-lock p99 gate did not pass, so it keeps its original block without the lock line.
+Elite/unknown bytes and every other rate/frame-generation mode remain unchanged. Runtime display locking
+defaults off; `TOTK_UNCAPPED_DISPLAY_LOCK=0` in `totk.env` still overrides Thor's generated line.
+See [mechanism, evidence and limits](../games/totk/android/APP.md#frame-rate); this is not universal qualification.
+
 
 The exact `settings.env` of each benchmarked device profile is recorded in
 [benchmarks/baseline-1.0.0.json](benchmarks/baseline-1.0.0.json).
@@ -95,6 +105,7 @@ Everything not in the menu is a developer switch. A selection:
 | `TOTK_MAP_WARN=0` | Startup-only opt-out of the default-on, best-effort game-process map warning (unset or `1`). Own scans use 60/20/5 s below 40% / 60% / above, with hysteresis, activity/jump tightening and fresh lag-sample reuse. Reduces warning overhead, not mapping growth; warning can be late. Log at 80%, notice at 88%, clear below 84%; does not prevent the map-limit abort. `0` starts no sampler for this feature; `2` (trace) / `3` (TEST-ONLY) remain opt-in. No menu/settings migration. See [APP.md](../games/totk/android/APP.md#process-map-limit-warning-default-on). |
 | `TOTK_MAP_WARN_TEST_BAND=slow\|medium\|fast` | TEST ONLY with `TOTK_MAP_WARN=2`: force the 60/20/5-second band at safe low occupancy; default unset = adaptive. Modes 1/3 ignore it. Counts and 80/88/84 notice policy stay real; activity can still advance an evaluation. Remove after testing; never force slow near the limit. |
 | `TOTK_COMPANION=0` | Disables the second-screen companion at runtime (no controller, display listener or poller is started). |
+| `TOTK_PAUSE_ON_DISPLAY_OFF=0` | Startup-only opt-out of default-on owner-display sleep pause (#9). Exact `0` restores lifecycle/focus-only pause and registers no display/window observer; unset and other values keep it on. Set in `totk.env`, not the menu or `settings.env`, then restart. Startup logs the raw request, enabled state and conservative external-output bypass described below. |
 | `TOTK_COMPANION_LOG=1` | Logs each companion status change and the first full snapshot to `totk.log`. |
 | `TOTK_INPUT_LOG=1` | Logs each **−** / **R** overlay-chord decision as `[chord] …`. |
 | `TOTK_VK_SHOT=300` | Saves every 300th frame as a screenshot. |
@@ -112,6 +123,44 @@ The complete, current list of switches with their status and evidence is in
 [games/totk/android/APP.md](../games/totk/android/APP.md) (the *Integration opt-in qualification index* under
 [Device profiles](../games/totk/android/APP.md#device-profiles), and the sections on the picture, frame rate and
 presentation) and the diagnostic switches in [games/totk/android/DEBUGGING.md](../games/totk/android/DEBUGGING.md).
+
+### Display-sleep pause and mirrored output
+
+The game's own display OFF/DOZE/DOZE_SUSPEND/ON_SUSPEND state pauses after 250 ms of stability;
+ON/VR clears that facet after 250 ms. Activity and focus pauses remain independent. Display identity is
+resampled on configuration/resume, window layout/reattachment and DisplayManager callbacks, so a move
+does not retain another panel's sleep state. Layout listeners register only on attached live trees,
+idempotently across attach/merge; teardown removes the registration from the tree that holds it.
+No autosave or process-survival guarantee is added.
+
+For a primary/built-in owner only, a currently ON public, valid external display advertised in
+`DisplayManager.DISPLAY_CATEGORY_PRESENTATION` bypasses this new facet. The default built-in panel and the
+built-in second-panel pair identified by the existing `DisplayClass` product-info/PNP policy do not
+qualify. If the activity itself owns an external display, that owner's sleep still pauses the game.
+This is conservative detection of an available output, **not proof of mirroring or displayed content**:
+an unrelated public virtual/recording/external output can also bypass while it stays ON. Connection
+alone, VR, private, off or suspended displays do not qualify. State is sampled when the owner turns
+off and rechecked for display-state/hotplug changes and before committing the debounced decision:
+unplugging or sleeping the last eligible output lets the pause apply to an OFF owner.
+The default owner is presumed internal only when product info is absent;
+explicit external product info still makes it follow its own power state. Vendor mirrors absent from
+that category and inaccurate/missing product info cannot be reliably detected; same-vendor PNP heuristics
+can misclassify a display. An explicitly external default display can itself qualify as an output for
+a different built-in owner. An already-confirmed sleep can also clear for such an output while the
+same owner's state is UNKNOWN. For frozen visible HDMI/USB-C DP/cast gameplay, use
+`TOTK_PAUSE_ON_DISPLAY_OFF=0` and restart as a firmware escape hatch.
+With the override, ordinary `onPause`/`onStop` and single-display/modal-focus pause still apply.
+
+The canonical native `totk.log` records effective `display-sleep decision=...` changes with owner and
+external display IDs: `pause-applied`, `skipped-external`, `awake`, `opt-out`, or `unknown-retained`.
+The line distinguishes this facet from the combined game's pause state. Repeated unchanged callbacks
+do not repeat it; OFF/ON candidates and external-skip decisions wait for the 250 ms debounce. An idle
+output still reporting ON can still bypass indefinitely, but its ID and effective skip are now explicit.
+
+Device qualification must include moves between already-ON/OFF panels, disconnect/reconnect, mirrored
+and external-owned HDMI/DP/casting, private/virtual outputs, initial-OFF startup and ordinary sleep.
+Host framework doubles cannot establish what a vendor physically shows or reports.
+
 
 ### Quick-menu capture fix
 

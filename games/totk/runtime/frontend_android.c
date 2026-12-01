@@ -173,6 +173,53 @@ static void present_timeline_invalidate_locked(void) {
     if (runtime_android_adaptive_slots_active())
         adaptive_slots_epoch_ns = runtime_now_ns();
 }
+
+/* Lock-free producer clock publication. All writers are serialized by
+ * display_mu; ALL shared payload fields are atomic too (no C data races).
+ * Sequential consistency makes an unchanged even sequence a coherent view.
+ * A preempted writer never makes the producer spin or acquire display_mu. */
+_Static_assert(ATOMIC_LLONG_LOCK_FREE == 2 && ATOMIC_LONG_LOCK_FREE == 2 &&
+    ATOMIC_INT_LOCK_FREE == 2, "display-lock snapshots require lock-free atomics");
+static struct {
+    _Atomic uint64_t sequence, effective_ns, nominal_ns, frame_ns, refresh_frame_ns, epoch;
+    _Atomic unsigned flags;
+} display_lock_publication;
+static void display_lock_publish_locked(void) {
+    unsigned flags = (present_slots_on ? RUNTIME_DISPLAY_LOCK_FIXED : 0) |
+        (present_slots_auto ? RUNTIME_DISPLAY_LOCK_AUTO : 0) |
+        (display_refresh_observed ? RUNTIME_DISPLAY_LOCK_OBSERVED : 0) |
+        (display_callback_calibrated ? RUNTIME_DISPLAY_LOCK_CALLBACK : 0) |
+        (display_fence_calibrated ? RUNTIME_DISPLAY_LOCK_FENCE : 0);
+    uint64_t sequence = atomic_load_explicit(&display_lock_publication.sequence, memory_order_relaxed);
+    atomic_store(&display_lock_publication.sequence, sequence + 1);
+    atomic_store(&display_lock_publication.effective_ns, (uint64_t)display_period_ns);
+    atomic_store(&display_lock_publication.nominal_ns, display_nominal_period_ns);
+    atomic_store(&display_lock_publication.frame_ns, display_clock.frame_ns);
+    atomic_store(&display_lock_publication.refresh_frame_ns, display_refresh_frame_ns);
+    atomic_store(&display_lock_publication.epoch, present_timeline_generation);
+    atomic_store(&display_lock_publication.flags, flags);
+    atomic_store(&display_lock_publication.sequence, sequence + 2);
+}
+int runtime_android_display_lock_clock(runtime_display_lock_observation *out, uint64_t now_ns) {
+    if (!out) return 0;
+    uint64_t sequence = atomic_load(&display_lock_publication.sequence);
+    if (!sequence || (sequence & 1)) return 0;
+    runtime_display_lock_observation snapshot = {
+        .effective_ns = atomic_load(&display_lock_publication.effective_ns),
+        .nominal_ns = atomic_load(&display_lock_publication.nominal_ns),
+        .frame_ns = atomic_load(&display_lock_publication.frame_ns),
+        .refresh_frame_ns = atomic_load(&display_lock_publication.refresh_frame_ns),
+        .epoch = atomic_load(&display_lock_publication.epoch),
+        .flags = atomic_load(&display_lock_publication.flags)};
+    if (atomic_load(&display_lock_publication.sequence) != sequence) return 0;
+    if (!snapshot.frame_ns || !(snapshot.flags & (RUNTIME_DISPLAY_LOCK_FIXED | RUNTIME_DISPLAY_LOCK_AUTO))) return 0;
+    if ((snapshot.flags & RUNTIME_DISPLAY_LOCK_AUTO) &&
+        (!(snapshot.flags & RUNTIME_DISPLAY_LOCK_OBSERVED) ||
+         !runtime_present_auto_clock_fresh(snapshot.frame_ns, snapshot.effective_ns,
+             snapshot.refresh_frame_ns, now_ns))) return 0;
+    *out = snapshot;
+    return 1;
+}
 /* -1 leaves that lifecycle facet unchanged. Record events even before startup
  * admission, since NativeActivity may publish its first window first. The stall
  * watchdog (threads.c) also pauses without a window or in the background. */
@@ -181,6 +228,7 @@ static void present_timeline_lifecycle(int window, int paused) {
     if (window >= 0) present_timeline_window = window;
     if (paused >= 0) present_timeline_paused = paused;
     present_timeline_invalidate_locked();
+    display_lock_publish_locked();
     int watch_paused = !present_timeline_window || present_timeline_paused;
     pthread_mutex_unlock(&display_mu);
     runtime_progress_pause(watch_paused);
@@ -228,6 +276,7 @@ void runtime_android_display_presented(uint64_t display_ns) {
         }
     }
     display_clock_report report = display_clock_report_locked(display_ns, force);
+    display_lock_publish_locked();
     pthread_mutex_unlock(&display_mu);
     display_clock_report_print(&report);
 }
@@ -1054,6 +1103,7 @@ static void display_refresh(int64_t period_ns, void *arg) {
         display_callback_measured_ns = display_fence_measured_ns = display_clock_report_ns = 0;
         present_timeline_invalidate_locked();
     }
+    display_lock_publish_locked();
     pthread_mutex_unlock(&display_mu);
     fprintf(stderr, "[totk-pace] display refresh declared %.3f Hz (%lld ns); timestamp calibration applies to all physical-clock modes\n", 1e9 / period_ns, (long long)period_ns);
 }
@@ -1075,6 +1125,7 @@ static void display_frame_observe(int64_t frame_ns, const AChoreographerFrameCal
         report = display_clock_report_locked((uint64_t)frame_ns, force);
     }
     if (timeline_data) present_timeline_publish_locked(timeline_data, frame_ns, fresh);
+    if (fresh) display_lock_publish_locked();
     if (fresh) pthread_cond_broadcast(&display_cv);
     if (fresh && predict_requested) pthread_cond_broadcast(&predict_cv);
     pthread_mutex_unlock(&display_mu);
@@ -1325,8 +1376,9 @@ static const char *const settings_keys[] = {
     /* frame generation timing block */
     "TOTK_REALTIME", "TOTK_FRAME_LAG", "TOTK_FPS_AUTO", "DM_PRESENT_HZ", "DM_PRESENT_INTERVAL", "TOTK_PRESENT_SLOTS",
     "TOTK_VK_PRESENT", "TOTK_ACQUIRE_CLOCK", "TOTK_PACE", "TOTK_ASYNC_REPLAY",
-    /* 40/Unlimited producer clocks and validated display-rate requests (not observed modes). */
-    "TOTK_UNCAPPED", "TOTK_UNCAPPED_HZ", "TOTK_UNCAPPED_INTERVAL", "TOTK_FRAME_RATE_HINT", "TOTK_FRAME_RATE_HINT_HZ",
+    /* Own-clock producers and validated display-rate requests (not observed modes). */
+    "TOTK_UNCAPPED", "TOTK_UNCAPPED_HZ", "TOTK_UNCAPPED_INTERVAL", "TOTK_UNCAPPED_DISPLAY_LOCK",
+    "TOTK_FRAME_RATE_HINT", "TOTK_FRAME_RATE_HINT_HZ",
     "TOTK_DATA_DIR",
 };
 static int settings_key(const char *name) {
@@ -1722,6 +1774,9 @@ static int start_game(const ANativeActivity *a) {
     snprintf(p, sizeof p, "%s/totk.env", g_data); env_file(p);
     android_driver_env_policy(); /* freeze driver options before any app worker or driver call */
     game_hold.enabled = android_game_hold_enabled(getenv("TOTK_GAME_HOLD"));
+    const char *display_pause = getenv("TOTK_PAUSE_ON_DISPLAY_OFF");
+    fprintf(stderr, "[totk-app] TOTK_PAUSE_ON_DISPLAY_OFF requested=%s enabled=%d (awake public external presentation outputs bypass built-in-owner sleep)\n",
+            display_pause ? display_pause : "unset", !display_pause || strcmp(display_pause, "0") != 0);
     gpu_profile_identity(a);
     log_mirror_start();   /* TOTK_LOGCAT is final now */
     live_ctl_start();     /* after totk.env: its values are the launch values a live "unset" returns to */
@@ -1827,6 +1882,51 @@ static int g_pad_seen;
 static overlay_chord g_chord;   /* Minus + R live overlay shortcut (overlay_chord.h); under g_pad_mu */
 static uint64_t mono_ns(void) { struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); return (uint64_t)ts.tv_sec * 1000000000u + (uint64_t)ts.tv_nsec; }
 static int64_t game_input_after_ns; /* UI-owned: do not replay queued events or a return-to-game button held across resume */
+
+/* ---------- focus routing diagnostics (UI thread, exact TOTK_FOCUS_LOG=1 only) ----------
+ * Count queue delivery separately from the game's pause/stale-event gates. Never change
+ * dispatch, focus, event timestamps or controller state. Each epoch prints at most eight
+ * keys and eight motions; the next lifecycle/routing line retains total delivery counts.
+ * Pre-dispatch can transfer event ownership; count that result without reading the event again. */
+static int focus_log_enabled = -1;
+static unsigned focus_log_epoch, focus_log_keys, focus_log_motions, focus_log_predispatched;
+static int focus_log_on(void) {
+    if (focus_log_enabled < 0) {
+        const char *option = getenv("TOTK_FOCUS_LOG");
+        focus_log_enabled = option && !strcmp(option, "1");
+    }
+    return focus_log_enabled;
+}
+static unsigned long long focus_log_elapsed_ms(void) {
+    struct timespec time = {0};
+    clock_gettime(CLOCK_BOOTTIME, &time);
+    return (unsigned long long)time.tv_sec * 1000 + (unsigned long long)time.tv_nsec / 1000000;
+}
+static void focus_trace_reset(const char *event, int value) {
+    if (!focus_log_on()) return;
+    fprintf(stderr, "[totk-focus] uptime_ms=%llu elapsed_ms=%llu event=%s value=%d epoch=%u keys=%u motions=%u predispatched=%u after_ns=%lld paused=%d\n",
+            (unsigned long long)(mono_ns() / 1000000), focus_log_elapsed_ms(), event, value,
+            focus_log_epoch, focus_log_keys, focus_log_motions, focus_log_predispatched, (long long)game_input_after_ns,
+            runtime_android_game_paused());
+    focus_log_epoch++; focus_log_keys = focus_log_motions = focus_log_predispatched = 0;
+}
+static void focus_trace_input(AInputEvent *event) {
+    if (!focus_log_on()) return;
+    int type = AInputEvent_getType(event);
+    int key = type == AINPUT_EVENT_TYPE_KEY;
+    if (!key && type != AINPUT_EVENT_TYPE_MOTION) return;
+    unsigned count = key ? ++focus_log_keys : ++focus_log_motions;
+    if (count > 8) return;
+    int64_t time = key ? AKeyEvent_getEventTime(event) : AMotionEvent_getEventTime(event);
+    int64_t down = key ? AKeyEvent_getDownTime(event) : 0;
+    int stale = time < game_input_after_ns || (key && down < game_input_after_ns);
+    fprintf(stderr, "[totk-focus] uptime_ms=%llu elapsed_ms=%llu event=input epoch=%u kind=%s count=%u device=%d source=0x%x action=%d code=%d time_ns=%lld down_ns=%lld after_ns=%lld paused=%d stale=%d\n",
+            (unsigned long long)(mono_ns() / 1000000), focus_log_elapsed_ms(), focus_log_epoch,
+            key ? "key" : "motion", count, AInputEvent_getDeviceId(event), AInputEvent_getSource(event),
+            key ? AKeyEvent_getAction(event) : AMotionEvent_getAction(event),
+            key ? AKeyEvent_getKeyCode(event) : -1, (long long)time, (long long)down,
+            (long long)game_input_after_ns, runtime_android_game_paused(), stale);
+}
 static void pad_key_locked(int bit, int down) {
     if (down) { if (!(g_keys >> bit & 1)) g_edges |= 1ull << bit; g_keys |= 1ull << bit; }
     else g_keys &= ~(1ull << bit);
@@ -2116,7 +2216,11 @@ static AInputQueue *g_queue;
 static int queue_cb(int fd, int events, void *data) {
     (void)fd; (void)events; AInputQueue *q = data; AInputEvent *ev;
     while (AInputQueue_getEvent(q, &ev) >= 0) {
-        if (AInputQueue_preDispatchEvent(q, ev)) continue;
+        if (AInputQueue_preDispatchEvent(q, ev)) {
+            if (focus_log_on()) focus_log_predispatched++;
+            continue;
+        }
+        focus_trace_input(ev);
         AInputQueue_finishEvent(q, ev, handle_input(ev));
     }
     return 1;
@@ -2443,26 +2547,34 @@ static void on_content_rect_changed(ANativeActivity *a, const ARect *rect) {
 }
 static void on_configuration_changed(ANativeActivity *a) {
     present_timeline_lifecycle(-1, -1);
+    focus_trace_reset("configuration_changed", 0);
     surface_parent_retry(a, g_window, "configuration-changed");
     vk_window_resized(g_window, g_window_epoch);
 }
 static void on_queue_created(ANativeActivity *a, AInputQueue *q) {
     (void)a; g_queue = q;
     AInputQueue_attachLooper(q, ALooper_forThread(), 1, queue_cb, q);
+    focus_trace_reset("queue_created", 0);
 }
-static void on_queue_destroyed(ANativeActivity *a, AInputQueue *q) { (void)a; AInputQueue_detachLooper(q); if (g_queue == q) g_queue = NULL; }
+static void on_queue_destroyed(ANativeActivity *a, AInputQueue *q) {
+    (void)a; AInputQueue_detachLooper(q);
+    if (g_queue == q) g_queue = NULL;
+    focus_trace_reset("queue_destroyed", 0);
+}
 static void on_focus(ANativeActivity *a, int focused) {
+    focus_trace_reset("window_focus", focused);
     if (focused) immersive(a);
     if (focused) {
         surface_parent_retry(a, g_window, "focus");
         vk_window_resized(g_window, g_window_epoch);
     } else { runtime_gamepad_clear(); runtime_feedback_quiet(); }   /* releases may not arrive while another window has focus; no rumble meanwhile */
 }
-/* UI-thread facets: focus cannot undo an actual lifecycle pause. A single
- * display's live recents tile may stay RESUMED; dual-screen focus stays free. */
+/* UI-thread facets: neither focus nor display wake can undo a lifecycle pause.
+ * A single display's recents tile may stay RESUMED; dual-screen focus stays free. */
 static int game_activity_paused, game_focus_paused;
+static int game_display_paused;
 static void android_game_pause_update(void) {
-    int paused = game_activity_paused || game_focus_paused;
+    int paused = game_activity_paused || game_focus_paused || game_display_paused;
     if (paused == runtime_android_game_paused()) return;
     game_input_after_ns = (int64_t)mono_ns();
     android_game_pause_set(&game_pause, paused);
@@ -2479,8 +2591,8 @@ static void android_game_pause_update(void) {
                 effect == ANDROID_GAME_HOLD_DEFER ? "Settings-defer" : "background-grace",
                 (unsigned long long)game_hold.generation);
     } else vk_pcache_background(paused);
-    fprintf(stderr, "[totk-app] game and audio %s: lifecycle=%d single-display-focus=%d\n",
-            paused ? "paused (pending saves may finish)" : "resumed", game_activity_paused, game_focus_paused);
+    fprintf(stderr, "[totk-app] game and audio %s: lifecycle=%d single-display-focus=%d display-off=%d\n",
+            paused ? "paused (pending saves may finish)" : "resumed", game_activity_paused, game_focus_paused, game_display_paused);
 }
 JNIEXPORT jboolean JNICALL Java_com_aure_totk_GameHold_nativeEnabled(JNIEnv *env, jclass cls) {
     (void)env; (void)cls;
@@ -2511,11 +2623,34 @@ void runtime_android_game_focus(JNIEnv *env, jclass cls, jboolean focused, jbool
     game_focus_paused = !focused && single_display;
     android_game_pause_update();
 }
+void runtime_android_game_display_paused(JNIEnv *env, jclass cls, jboolean paused) {
+    (void)env; (void)cls;
+    game_display_paused = !!paused;
+    android_game_pause_update();
+}
+void runtime_android_game_display_decision(JNIEnv *env, jclass cls, int owner, int external, int decision) {
+    (void)env; (void)cls;
+    static int logged, last_owner, last_external, last_decision;
+    if (logged && owner == last_owner && external == last_external && decision == last_decision) return;
+    logged = 1; last_owner = owner; last_external = external; last_decision = decision;
+    const char *reason = decision == 0 ? "awake" : decision == 1 ? "pause-applied" :
+        decision == 2 ? "skipped-external" : decision == 3 ? "opt-out" : "unknown-retained";
+    fprintf(stderr, "[totk-app] display-sleep decision=%s owner=%d external=%d facet-paused=%d game-paused=%d\n",
+            reason, owner, external, decision == 1, runtime_android_game_paused());
+}
+jboolean runtime_android_game_display_pause_enabled(JNIEnv *env, jclass cls) {
+    (void)env; (void)cls;
+    const char *option = getenv("TOTK_PAUSE_ON_DISPLAY_OFF");
+    int enabled = !option || strcmp(option, "0");
+    if (!enabled) runtime_android_game_display_decision(env, cls, -1, -1, 3);
+    return enabled ? JNI_TRUE : JNI_FALSE;
+}
 /* Top-resumed is global; window focus is per-display. Clear held/queued input
- * when controller routing changes, without altering either background-pause facet. */
+ * when controller routing changes, without altering the background-pause facets. */
 void runtime_android_game_input_focus(JNIEnv *env, jclass cls, jboolean top) {
     (void)env; (void)cls;
     game_input_after_ns = (int64_t)mono_ns();
+    focus_trace_reset("top_resumed", top);
     /* Losing routing clears everything held; regaining it clears only the controller state, so a companion shortcut
      * issued in between (a synthetic key with its pending edge) still reaches the game. */
     if (top) runtime_gamepad_clear();
@@ -2524,6 +2659,7 @@ void runtime_android_game_input_focus(JNIEnv *env, jclass cls, jboolean top) {
 static void android_game_lifecycle_pause(int paused) {
     game_activity_paused = paused;
     android_game_pause_update();
+    focus_trace_reset("lifecycle_pause", paused);
 }
 static void on_pause(ANativeActivity *a) { (void)a; android_game_lifecycle_pause(1); android_exit_notice_event(1); }
 static void on_stop(ANativeActivity *a) { (void)a; android_game_lifecycle_pause(1); }

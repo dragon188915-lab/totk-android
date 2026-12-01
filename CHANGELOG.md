@@ -6,6 +6,22 @@ the game version it runs is shown separately. versionCode = major × 10000 + min
 ## Unreleased
 
 ### Graphics
+- Use an own-clock 30 fps producer with fixed presentation slots on the Duo's Snapdragon 7 Gen 4 class and the
+  Thor's Snapdragon 8 Gen 2 class, with frame generation off and latency “Fixed for 30 fps”. The Thor also enables the
+  self-adjusting display lock (`TOTK_UNCAPPED_DISPLAY_LOCK`), which locks the producer to two measured refreshes; without
+  it the Thor's 60.07 Hz panel drifted against a fixed 30.000 Hz clock (6.0% ~16.7 ms holds). Duo Light30: >50 ms
+  frames/window 3.05 → 0.12 at about 30 fps. Thor with the lock: all primary metrics unchanged against its native 30
+  preset, ~16.7 ms holds 0.19% / 0.06%, normal game clock. Elite, unknown chips and every other mode are unchanged.
+  `TOTK_UNCAPPED_DISPLAY_LOCK=0` in totk.env still wins. See the [frame-rate evidence and limits](games/totk/android/APP.md#frame-rate).
+- At 40 fps with “Keep the GPU busy”, ask Android for clocks matching the 25 ms frame (22.5 ms target) instead of a
+  60 fps frame (15 ms). Odin: 0.45 W less USB power, CPU/GPU peaks 1.6/1.75 °C lower, p95 31.0 → 28.6 ms, 40 fps
+  unchanged; Thor unchanged. `TOTK_ADPF_PRODUCER_PERIOD=0` restores the old target.
+
+## 1.1.0 (versionCode 10100), game 1.4.3
+
+Released 2026-11-28.
+
+### Graphics
 - Detach images from the storage lookup when their owning pool is released, so reused guest addresses
   cannot discover the previous pool's image. Existing texture and write-back owners retain their images
   until ordinary fenced retirement; detached renderings cannot write back into replacement storage.
@@ -15,6 +31,19 @@ the game version it runs is shown separately. versionCode = major × 10000 + min
   rumble up to the motor's maximum, not beyond the hardware's strength. Keep the 100 % default, presets and stored
   choices unchanged; vibration renewal timing is unchanged.
 
+### Game lifecycle
+- Pause game frames, audio and input when the game's own display sleeps, including vendor sleep paths
+  that leave the activity resumed (#9). Debounce display transitions by 250 ms, withdraw the refresh
+  preference while asleep, and request one save-mirror flush per sleep/stop interval. A sleeping second
+  panel alone does not pause the game; waking cannot undo an activity/focus pause.
+  Resample and re-key on activity/window display moves and removal. Skip this new facet for a built-in
+  owner while an awake public external presentation output may be showing a mirror (not the built-in
+  second panel); an external owner still follows its own state. Startup-only `TOTK_PAUSE_ON_DISPLAY_OFF=0`
+  restores the previous lifecycle/focus-only behavior for firmware/mirroring quirks; default on.
+  Register layout observers only on attached live trees, with idempotent attach/merge cleanup. Log each
+  effective owner/output pause decision once in the native log; external bypass requires current ON,
+  not connection alone or VR, and sleeping/unplugging that output restores the OFF-owner pause.
+
 ### Setup
 - Explain failed merged-game-data integrity checks and name the IVFC level instead of showing an unexpected
   internal error with “exit 0” (#29). Suggest verifying/re-dumping the original 1.0.0 base and 1.4.3 update,
@@ -23,6 +52,16 @@ the game version it runs is shown separately. versionCode = major × 10000 + min
   failures and cancellation retain their existing classifications. Verification requirements are unchanged.
 
 ### Fixed
+- Keep the live companion cover task and its bounded focus recovery across same-panel Presentation replacements.
+  Wake-time display changes no longer cancel that recovery merely by rebuilding the companion window.
+  Recovery still requires our live cover's top-resumed authority within the original 1000 ms deadline.
+  Other-app focus guards, ordinary automatic-return decisions and companion touch stay unchanged.
+  Restore only a still-queued 300 ms ordinary return actually canceled by our window replacement, once after
+  re-show with a fresh full 300 ms delay; never retry consumed/refused intent on an unrelated display event.
+  Discard that saved intent if selection disappears, replacement show fails, or a different panel is selected.
+  Cover-token consumption cancels ordinary recovery; an ordinary move consumes pending cover recovery,
+  so delayed top-gain acknowledgments cannot duplicate a recovery through the other path.
+  Exact `TOTK_COMPANION_WAKE_FOCUS=0` restores the old cover behavior but leaves ordinary re-queue enabled.
 - Ignore reserved save-set root metadata when exporting, syncing, backing up or importing saves (#19).
   Matching is case-sensitive: `totk-native-saves.json`, its `.tmp` and the `TotK Native saves` wrapper
   are reserved at the set root; hidden `.*.partial` write markers/subtrees are excluded at every depth
@@ -41,6 +80,9 @@ the game version it runs is shown separately. versionCode = major × 10000 + min
   metadata reads.
 
 ### Developer tools
+- Add default-off `TOTK_FOCUS_LOG=1` routing diagnostics for dual-screen wake/input failures.
+  Record timestamped display, companion/cover lifecycle and focus-recovery decisions, plus bounded native
+  input-queue delivery and stale/pause gates. This is logging only, not a wake-focus fix or a new focus policy.
 - Support explicit single-switch benchmark treatments with `--expected-difference SWITCH:REFERENCE:NEW` in
   `compare.py` and restart `abtest.py`: require the declared on/off states, reject UNKNOWN, ineffective treatments
   and extra switch differences, and preserve raw signatures. Parse authenticated one-primary v3 startup evidence.
