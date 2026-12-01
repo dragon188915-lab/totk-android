@@ -1,0 +1,853 @@
+# Builds TotK Native with Eden-style on-screen controls, on GitHub's servers. No game files are needed to build.
+# Put this file in your repository at .github/workflows/totk-touch.yml, then Actions -> "Build TotK Native with touch controls" -> Run workflow.
+# The app is built from the latest official release of AurelioB/totk-android; the controls are added by the patch embedded below.
+name: Build TotK Native with touch controls
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "Upstream release tag (empty = latest release)"
+        default: ""
+      app_id:
+        description: "App id. The default installs NEXT TO the official app (it needs its own setup). com.aure.totk replaces the official app (uninstall it first, export your saves)."
+        default: "com.aure.totk.touch"
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 330
+    env:
+      GH_TOKEN: ${{ github.token }}
+      UP: AurelioB/totk-android
+      REF: ${{ inputs.ref }}
+      APP_ID: ${{ inputs.app_id || 'com.aure.totk.touch' }}
+    steps:
+      - name: Pick the upstream version
+        run: |
+          TAG="$REF"
+          if [ -z "$TAG" ]; then TAG=$(gh release view --repo "$UP" --json tagName --jq .tagName); fi
+          echo "TAG=$TAG" >> "$GITHUB_ENV"
+          echo "upstream version: $TAG"
+
+      - name: Get the source
+        run: git clone --depth 1 --branch "$TAG" "https://github.com/$UP.git" src
+
+      - name: Add the on-screen controls
+        run: |
+          mkdir -p touch
+          cat > touch/TouchOverlay.java <<'JAVA_EOF'
+          package com.aure.totk.setup;
+
+          import android.app.Activity;
+          import android.app.Dialog;
+          import android.content.Context;
+          import android.content.SharedPreferences;
+          import android.graphics.Canvas;
+          import android.graphics.DashPathEffect;
+          import android.graphics.Paint;
+          import android.graphics.Rect;
+          import android.graphics.RectF;
+          import android.graphics.drawable.ColorDrawable;
+          import android.hardware.input.InputManager;
+          import android.util.Log;
+          import android.view.Gravity;
+          import android.view.HapticFeedbackConstants;
+          import android.view.InputDevice;
+          import android.view.MotionEvent;
+          import android.view.View;
+          import android.view.ViewGroup;
+          import android.view.Window;
+          import android.widget.LinearLayout;
+          import android.widget.PopupWindow;
+          import android.widget.ScrollView;
+          import android.widget.TextView;
+          import java.util.ArrayList;
+          import java.util.List;
+
+          /**
+           * On-screen gamepad for TotK Native. The controls, their default places and sizes, and every setting (show, scale, opacity,
+           * touch haptics, relative stick centre, D-pad slide, hide on a controller, snap to grid, toggle controls, edit and reset)
+           * follow Eden's Android overlay; the look is the app's own (Theme / Widgets). NativeActivity hands the window's input queue
+           * to native code, so the controls live in their own non-focusable PopupWindow, which receives normal touch events; the
+           * state reaches runtime/frontend_android.c through TotkActivity.nativeTouchPad. Bit numbers are the SW_* enum there.
+           */
+          public final class TouchOverlay extends View implements InputManager.InputDeviceListener {
+              public interface Sink { void pad(long buttons, int lx, int ly, int rx, int ry); }
+
+              private static final String TAG = "TotkTouch";
+              private static final int BIT_A = 0, BIT_B = 1, BIT_X = 2, BIT_Y = 3, BIT_LS = 4, BIT_RS = 5, BIT_L = 6, BIT_R = 7,
+                      BIT_ZL = 8, BIT_ZR = 9, BIT_PLUS = 10, BIT_MINUS = 11, BIT_LEFT = 12, BIT_UP = 13, BIT_RIGHT = 14, BIT_DOWN = 15;
+              private static final int K_BTN = 0, K_SHOULDER = 1, K_DPAD = 2, K_STICK = 3;
+
+              private static final class Ctl {
+                  final String id, label, title; final int kind, bit; final float defX, defY, factor;
+                  float x, y, ind = 1f; boolean visible = true;
+                  int pointer = -1; boolean pressed; int dirs; float ax, ay, vx, vy;
+                  Ctl(String id, String label, String title, int kind, int bit, int px, int py, float factor) {
+                      this.id = id; this.label = label; this.title = title; this.kind = kind; this.bit = bit;
+                      defX = x = px / 1000f; defY = y = py / 1000f; this.factor = factor;
+                  }
+                  void reset() { x = defX; y = defY; ind = 1f; visible = true; }
+              }
+
+              private final Activity act;
+              private final Sink sink;
+              private final List<Ctl> ctls = new ArrayList<>();
+              private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG), text = new Paint(Paint.ANTI_ALIAS_FLAG);
+              private final RectF box = new RectF(), doneBox = new RectF(), resetBox = new RectF(), pillBox = new RectF();
+              private PopupWindow popup;
+              private boolean showOverlay = true, haptics = true, relCenter = true, dpadSlide = true, hideOnPad = true, snap;
+              private int scale = 50, opacity = 100, grid = 32;
+              private boolean padPresent, edit, ready, dpadFixed;
+              private long lastButtons = -1;
+              private int lastLx, lastLy, lastRx, lastRy, attempts, pillPointer = -1, barPointer = -1, editPointer = -1;
+              private Ctl editCtl;
+              private float editDx, editDy, editStartX, editStartY;
+              private boolean editMoved;
+              private Dialog dialog;
+
+              public TouchOverlay(Activity activity, Sink sink) {
+                  super(activity);
+                  this.act = activity; this.sink = sink;
+                  Theme.init(activity);
+                  // Eden's controls with its default places (thousandths of the window, centres) and size factors (of the short side).
+                  ctls.add(new Ctl("zl", "ZL", "ZL", K_SHOULDER, BIT_ZL, 70, 90, 0.26f));
+                  ctls.add(new Ctl("l", "L", "L", K_SHOULDER, BIT_L, 70, 220, 0.26f));
+                  ctls.add(new Ctl("zr", "ZR", "ZR", K_SHOULDER, BIT_ZR, 930, 90, 0.26f));
+                  ctls.add(new Ctl("r", "R", "R", K_SHOULDER, BIT_R, 930, 220, 0.26f));
+                  ctls.add(new Ctl("minus", "-", "Minus", K_BTN, BIT_MINUS, 460, 950, 0.07f));
+                  ctls.add(new Ctl("plus", "+", "Plus", K_BTN, BIT_PLUS, 540, 950, 0.07f));
+                  ctls.add(new Ctl("l3", "L3", "Left stick click", K_BTN, BIT_LS, 870, 400, 0.155f));
+                  ctls.add(new Ctl("r3", "R3", "Right stick click", K_BTN, BIT_RS, 960, 430, 0.155f));
+                  ctls.add(new Ctl("dpad", "", "D-pad", K_DPAD, -1, 260, 790, 0.25f));
+                  ctls.add(new Ctl("ls", "", "Left stick", K_STICK, -1, 100, 670, 0.30f));
+                  ctls.add(new Ctl("rs", "", "Right stick", K_STICK, -1, 900, 670, 0.30f));
+                  ctls.add(new Ctl("a", "A", "A", K_BTN, BIT_A, 760, 790, 0.11f));
+                  ctls.add(new Ctl("b", "B", "B", K_BTN, BIT_B, 710, 900, 0.11f));
+                  ctls.add(new Ctl("x", "X", "X", K_BTN, BIT_X, 710, 680, 0.11f));
+                  ctls.add(new Ctl("y", "Y", "Y", K_BTN, BIT_Y, 660, 790, 0.11f));
+                  text.setTextAlign(Paint.Align.CENTER);
+                  text.setTypeface(Theme.semibold);
+                  setFocusable(false);
+                  loadSettings();
+              }
+
+              // ---------------------------------------------------------------- lifecycle
+              public void show() {
+                  final View decor = act.getWindow().getDecorView();
+                  decor.post(new Runnable() {
+                      @Override public void run() {
+                          if (popup != null) return;
+                          if (decor.getWindowToken() == null) {
+                              if (++attempts < 20) decor.postDelayed(this, 250);
+                              return;
+                          }
+                          try {
+                              PopupWindow p = new PopupWindow(TouchOverlay.this, ViewGroup.LayoutParams.MATCH_PARENT,
+                                      ViewGroup.LayoutParams.MATCH_PARENT, false);
+                              p.setClippingEnabled(false);
+                              p.setTouchable(true);
+                              p.setFocusable(false);
+                              p.setOutsideTouchable(false);
+                              p.setInputMethodMode(PopupWindow.INPUT_METHOD_NOT_NEEDED);
+                              p.showAtLocation(decor, Gravity.NO_GRAVITY, 0, 0);
+                              popup = p;
+                              sink.pad(0L, 0, 0, 0, 0);   // a pad is "connected" from now on
+                          } catch (RuntimeException e) {
+                              Log.w(TAG, "On-screen controls unavailable", e);
+                              if (++attempts < 20) decor.postDelayed(this, 500);
+                          }
+                      }
+                  });
+              }
+
+              @Override protected void onAttachedToWindow() {
+                  super.onAttachedToWindow();
+                  InputManager im = (InputManager) getContext().getSystemService(Context.INPUT_SERVICE);
+                  if (im != null) im.registerInputDeviceListener(this, getHandler());
+                  padPresent = scanPads();
+              }
+              @Override protected void onDetachedFromWindow() {
+                  InputManager im = (InputManager) getContext().getSystemService(Context.INPUT_SERVICE);
+                  if (im != null) im.unregisterInputDeviceListener(this);
+                  super.onDetachedFromWindow();
+              }
+              @Override public void onInputDeviceAdded(int id) { padChanged(); }
+              @Override public void onInputDeviceRemoved(int id) { padChanged(); }
+              @Override public void onInputDeviceChanged(int id) { padChanged(); }
+              private void padChanged() {
+                  boolean now = scanPads();
+                  if (now != padPresent) { padPresent = now; if (!live()) releaseAll(); postInvalidate(); }
+              }
+              private static boolean scanPads() {
+                  for (int id : InputDevice.getDeviceIds()) {
+                      InputDevice d = InputDevice.getDevice(id);
+                      if (d == null || d.isVirtual()) continue;
+                      int s = d.getSources();
+                      if ((s & InputDevice.SOURCE_GAMEPAD) == InputDevice.SOURCE_GAMEPAD
+                              || (s & InputDevice.SOURCE_JOYSTICK) == InputDevice.SOURCE_JOYSTICK) return true;
+                  }
+                  return false;
+              }
+              private boolean live() { return showOverlay && !(hideOnPad && padPresent); }
+
+              // ---------------------------------------------------------------- settings
+              private SharedPreferences prefs() { return act.getSharedPreferences("totk_touch", Context.MODE_PRIVATE); }
+              private void loadSettings() {
+                  SharedPreferences p = prefs();
+                  showOverlay = p.getBoolean("show", true); haptics = p.getBoolean("haptics", true);
+                  relCenter = p.getBoolean("relcenter", true); dpadSlide = p.getBoolean("dpadslide", true);
+                  hideOnPad = p.getBoolean("hideonpad", true); snap = p.getBoolean("snap", false);
+                  scale = Math.max(0, Math.min(150, p.getInt("scale", 50))); opacity = Math.max(0, Math.min(100, p.getInt("opacity", 100)));
+                  grid = Math.max(8, p.getInt("grid", 32));
+                  for (Ctl c : ctls) {
+                      c.x = p.getFloat(c.id + ".x", c.defX); c.y = p.getFloat(c.id + ".y", c.defY);
+                      c.ind = p.getFloat(c.id + ".s", 1f); c.visible = p.getBoolean(c.id + ".v", true);
+                  }
+              }
+              private void saveSettings() {
+                  SharedPreferences.Editor e = prefs().edit();
+                  e.putBoolean("show", showOverlay).putBoolean("haptics", haptics).putBoolean("relcenter", relCenter)
+                          .putBoolean("dpadslide", dpadSlide).putBoolean("hideonpad", hideOnPad).putBoolean("snap", snap)
+                          .putInt("scale", scale).putInt("opacity", opacity).putInt("grid", grid);
+                  for (Ctl c : ctls) {
+                      e.putFloat(c.id + ".x", c.x).putFloat(c.id + ".y", c.y).putFloat(c.id + ".s", c.ind).putBoolean(c.id + ".v", c.visible);
+                  }
+                  e.apply();
+              }
+              private void resetLayout() {
+                  SharedPreferences.Editor e = prefs().edit();
+                  for (Ctl c : ctls) { e.remove(c.id + ".x").remove(c.id + ".y").remove(c.id + ".s").remove(c.id + ".v"); c.reset(); }
+                  e.apply();
+                  invalidate();
+              }
+
+              // ---------------------------------------------------------------- geometry
+              @Override protected void onSizeChanged(int w, int h, int ow, int oh) { super.onSizeChanged(w, h, ow, oh); ready = w > 0 && h > 0; }
+              private float unit() { return Math.min(getWidth(), getHeight()); }
+              private float base(Ctl c) { return unit() * c.factor * (scale + 50) / 100f * (c.ind > 0 ? c.ind : 1f); }
+              private float px(Ctl c) { return c.x * getWidth(); }
+              private float py(Ctl c) { return c.y * getHeight(); }
+              private float halfW(Ctl c) { return base(c) / 2f; }
+              private float halfH(Ctl c) { return c.kind == K_SHOULDER ? base(c) * 98.58f / 244.91f / 2f : base(c) / 2f; }
+
+              private boolean hit(Ctl c, float x, float y, float slop) {
+                  float dx = x - px(c), dy = y - py(c);
+                  if (c.kind == K_SHOULDER) return Math.abs(dx) <= halfW(c) * (1 + slop) && Math.abs(dy) <= halfH(c) * (1 + slop);
+                  float r = halfW(c) * (1 + slop);
+                  return dx * dx + dy * dy <= r * r;
+              }
+
+              // ---------------------------------------------------------------- drawing (the app's glass, lime selection, Zonai teal)
+              private float o() { return opacity / 100f; }
+              private void glass(Canvas c, boolean lit) {
+                  paint.setStyle(Paint.Style.FILL);
+                  paint.setColor(lit ? Theme.alpha(Theme.SEL, .30f + .25f * o()) : Theme.alpha(Theme.GLASS, .30f + .60f * o()));
+                  if (lit) paint.setShadowLayer(Theme.f(14), 0, 0, Theme.alpha(Theme.SEL_GLOW, o()));
+              }
+              private void rim(boolean lit, float w) {
+                  paint.clearShadowLayer();
+                  paint.setStyle(Paint.Style.STROKE); paint.setStrokeWidth(Theme.f(w));
+                  paint.setColor(lit ? Theme.alpha(Theme.SEL, Math.max(.5f, o())) : Theme.alpha(Theme.KEY, .20f + .55f * o()));
+              }
+              private void label(Canvas c, String s, float cx, float cy, float size, boolean lit) {
+                  text.setTextSize(size);
+                  text.setColor(lit ? Theme.TEXT_LIT : Theme.alpha(Theme.TEXT, .35f + .65f * o()));
+                  Paint.FontMetrics fm = text.getFontMetrics();
+                  c.drawText(s, cx, cy - (fm.ascent + fm.descent) / 2f, text);
+              }
+
+              @Override protected void onDraw(Canvas c) {
+                  if (!ready) return;
+                  if (edit) {
+                      c.drawColor(Theme.alpha(Theme.INK, .55f));
+                      if (snap) drawGrid(c);
+                  }
+                  if (live() || edit) {
+                      for (Ctl k : ctls) { if (k.visible || edit) drawCtl(c, k); }
+                  }
+                  if (edit) drawBar(c); else drawPill(c);
+              }
+
+              private void drawGrid(Canvas c) {
+                  paint.setStyle(Paint.Style.STROKE); paint.setStrokeWidth(1f); paint.setColor(Theme.alpha(Theme.RULE_SOFT, .8f));
+                  paint.clearShadowLayer(); paint.setPathEffect(null);
+                  for (float x = 0; x <= getWidth(); x += grid) c.drawLine(x, 0, x, getHeight(), paint);
+                  for (float y = 0; y <= getHeight(); y += grid) c.drawLine(0, y, getWidth(), y, paint);
+              }
+
+              private void drawPill(Canvas c) {
+                  float h = getHeight(), w = getWidth(), pw = 0.17f * h, ph = 0.055f * h;
+                  pillBox.set(w / 2f - pw / 2f, 0.012f * h, w / 2f + pw / 2f, 0.012f * h + ph);
+                  float a = live() ? .55f : .30f;
+                  paint.setStyle(Paint.Style.FILL); paint.setColor(Theme.alpha(Theme.GLASS, a)); paint.clearShadowLayer(); paint.setPathEffect(null);
+                  c.drawRoundRect(pillBox, ph / 2, ph / 2, paint);
+                  paint.setStyle(Paint.Style.STROKE); paint.setStrokeWidth(Theme.f(1.5f)); paint.setColor(Theme.alpha(Theme.KEY, a));
+                  c.drawRoundRect(pillBox, ph / 2, ph / 2, paint);
+                  paint.setStyle(Paint.Style.FILL); paint.setColor(Theme.alpha(Theme.GOLD, Math.min(1f, a + .25f)));
+                  for (int i = -1; i <= 1; i++) Theme.diamond(c, pillBox.centerX() + i * ph * 0.62f, pillBox.centerY(), ph * 0.14f, paint);
+              }
+
+              private void drawCtl(Canvas c, Ctl k) {
+                  boolean faint = edit && !k.visible, sel = edit && k == editCtl;
+                  float cx = px(k), cy = py(k);
+                  paint.setPathEffect(faint ? new DashPathEffect(new float[]{Theme.f(10), Theme.f(8)}, 0f) : null);
+                  float save = faint ? .45f : 1f;
+                  switch (k.kind) {
+                      case K_BTN: {
+                          float r = base(k) / 2f; boolean lit = k.pressed;
+                          glass(c, lit); if (faint) paint.setAlpha(60); c.drawCircle(cx, cy, r, paint);
+                          rim(lit, 2f); if (faint) paint.setAlpha(120); c.drawCircle(cx, cy, r, paint);
+                          paint.setStyle(Paint.Style.STROKE); paint.setStrokeWidth(Theme.f(1f));
+                          paint.setColor(Theme.alpha(Theme.ZONAI, (lit ? .0f : .30f) * o() * save)); c.drawCircle(cx, cy, r * 0.8f, paint);
+                          label(c, k.label, cx, cy, r * (k.label.length() > 1 ? 0.62f : 0.9f), lit);
+                          break;
+                      }
+                      case K_SHOULDER: {
+                          float hw = halfW(k), hh = halfH(k); boolean lit = k.pressed;
+                          box.set(cx - hw, cy - hh, cx + hw, cy + hh);
+                          glass(c, lit); if (faint) paint.setAlpha(60); c.drawRoundRect(box, hh, hh, paint);
+                          rim(lit, 2f); if (faint) paint.setAlpha(120); c.drawRoundRect(box, hh, hh, paint);
+                          label(c, k.label, cx, cy, hh * 1.05f, lit);
+                          break;
+                      }
+                      case K_DPAD: drawDpad(c, k, cx, cy, faint); break;
+                      case K_STICK: {
+                          float r = base(k) / 2f, kr = r * 0.5f;
+                          float bx = k.pointer != -1 ? k.vx : cx, by = k.pointer != -1 ? k.vy : cy;
+                          paint.setStyle(Paint.Style.FILL); paint.clearShadowLayer();
+                          paint.setColor(Theme.alpha(Theme.GLASS, (.18f + .30f * o()) * save)); c.drawCircle(bx, by, r, paint);
+                          paint.setStyle(Paint.Style.STROKE); paint.setStrokeWidth(Theme.f(2f));
+                          paint.setColor(Theme.alpha(Theme.RULE, (.4f + .6f * o()) * save)); c.drawCircle(bx, by, r, paint);
+                          paint.setStrokeWidth(Theme.f(1f)); paint.setColor(Theme.alpha(Theme.ZONAI, .30f * o() * save));
+                          c.drawCircle(bx, by, r * 0.62f, paint);
+                          float kx = bx + k.ax * (r - kr), ky = by + k.ay * (r - kr); boolean lit = k.pointer != -1;
+                          glass(c, lit); if (faint) paint.setAlpha(60); c.drawCircle(kx, ky, kr, paint);
+                          paint.clearShadowLayer(); paint.setStyle(Paint.Style.STROKE); paint.setStrokeWidth(Theme.f(2.2f));
+                          paint.setColor(lit ? Theme.alpha(Theme.SEL, Math.max(.5f, o())) : Theme.alpha(Theme.ZONAI, (.45f + .5f * o()) * save));
+                          c.drawCircle(kx, ky, kr, paint);
+                          break;
+                      }
+                      default: break;
+                  }
+                  paint.setPathEffect(null); paint.clearShadowLayer();
+                  if (sel) {
+                      paint.setStyle(Paint.Style.STROKE); paint.setStrokeWidth(Theme.f(2.5f)); paint.setColor(Theme.GOLD);
+                      paint.setPathEffect(new DashPathEffect(new float[]{Theme.f(14), Theme.f(9)}, 0f));
+                      float pad = Theme.f(10);
+                      if (k.kind == K_SHOULDER) { box.set(cx - halfW(k) - pad, cy - halfH(k) - pad, cx + halfW(k) + pad, cy + halfH(k) + pad); c.drawRoundRect(box, pad * 2, pad * 2, paint); }
+                      else c.drawCircle(cx, cy, halfW(k) + pad, paint);
+                      paint.setPathEffect(null);
+                  }
+              }
+
+              private void drawDpad(Canvas c, Ctl k, float cx, float cy, boolean faint) {
+                  float r = base(k) / 2f, aw = r * 0.36f;
+                  int[][] dirs = {{0, -1, BIT_UP}, {0, 1, BIT_DOWN}, {-1, 0, BIT_LEFT}, {1, 0, BIT_RIGHT}};
+                  for (int[] d : dirs) {
+                      boolean lit = (k.dirs >> d[2] & 1) != 0;
+                      float x0 = cx - aw, y0 = cy - aw, x1 = cx + aw, y1 = cy + aw;
+                      if (d[0] < 0) x0 = cx - r; if (d[0] > 0) x1 = cx + r; if (d[1] < 0) y0 = cy - r; if (d[1] > 0) y1 = cy + r;
+                      box.set(x0, y0, x1, y1);
+                      glass(c, lit); if (faint) paint.setAlpha(60); c.drawRoundRect(box, aw * .5f, aw * .5f, paint);
+                      rim(lit, 2f); if (faint) paint.setAlpha(120); c.drawRoundRect(box, aw * .5f, aw * .5f, paint);
+                      paint.clearShadowLayer(); paint.setStyle(Paint.Style.FILL);
+                      paint.setColor(lit ? Theme.TEXT_LIT : Theme.alpha(Theme.GOLD, .35f + .6f * o()));
+                      Theme.diamond(c, cx + d[0] * r * .66f, cy + d[1] * r * .66f, aw * .26f, paint);
+                  }
+              }
+
+              private void pillButton(Canvas c, RectF b, String s, boolean primary) {
+                  float r = b.height() * .32f;
+                  paint.clearShadowLayer(); paint.setPathEffect(null); paint.setStyle(Paint.Style.FILL);
+                  if (primary) paint.setShader(new android.graphics.LinearGradient(0, b.top, 0, b.bottom, Theme.SEL, Theme.SEL_DIM, android.graphics.Shader.TileMode.CLAMP));
+                  else paint.setColor(Theme.GLASS2);
+                  c.drawRoundRect(b, r, r, paint); paint.setShader(null);
+                  paint.setStyle(Paint.Style.STROKE); paint.setStrokeWidth(Theme.f(1.5f)); paint.setColor(primary ? Theme.SEL : Theme.RULE);
+                  c.drawRoundRect(b, r, r, paint);
+                  text.setTextSize(b.height() * .42f); text.setColor(primary ? Theme.KEY_INK : Theme.TEXT);
+                  Paint.FontMetrics fm = text.getFontMetrics();
+                  c.drawText(s, b.centerX(), b.centerY() - (fm.ascent + fm.descent) / 2f, text);
+              }
+
+              private void drawBar(Canvas c) {
+                  float h = getHeight(), w = getWidth(), bw = 0.26f * h, bh = 0.095f * h, y = h - bh - 0.035f * h, gap = 0.03f * h;
+                  resetBox.set(w / 2f - gap / 2f - bw, y, w / 2f - gap / 2f, y + bh);
+                  doneBox.set(w / 2f + gap / 2f, y, w / 2f + gap / 2f + bw, y + bh);
+                  pillButton(c, resetBox, "Reset overlay", false);
+                  pillButton(c, doneBox, "Done", true);
+                  text.setTextSize(0.034f * h); text.setColor(Theme.TEXT2);
+                  c.drawText("Drag a control to move it. Tap it to change its size.", w / 2f, y - 0.04f * h, text);
+              }
+
+              // ---------------------------------------------------------------- touch while playing
+              @Override public boolean onTouchEvent(MotionEvent e) {
+                  int a = e.getActionMasked();
+                  if (edit) return editTouch(e, a);
+                  boolean on = live();
+                  switch (a) {
+                      case MotionEvent.ACTION_DOWN:
+                      case MotionEvent.ACTION_POINTER_DOWN: {
+                          int i = e.getActionIndex();
+                          down(e.getPointerId(i), e.getX(i), e.getY(i), on);
+                          break;
+                      }
+                      case MotionEvent.ACTION_MOVE:
+                          for (int i = 0; i < e.getPointerCount(); i++) move(e.getPointerId(i), e.getX(i), e.getY(i));
+                          break;
+                      case MotionEvent.ACTION_POINTER_UP:
+                      case MotionEvent.ACTION_UP: {
+                          int i = e.getActionIndex();
+                          up(e.getPointerId(i), e.getX(i), e.getY(i));
+                          break;
+                      }
+                      case MotionEvent.ACTION_CANCEL: releaseAll(); return true;
+                      default: break;
+                  }
+                  push(false);
+                  invalidate();
+                  return true;
+              }
+
+              private Ctl byPointer(int id) { for (Ctl c : ctls) if (c.pointer == id) return c; return null; }
+
+              private void down(int id, float x, float y, boolean on) {
+                  if (pillPointer == -1 && pillBox.contains(x, y)) { pillPointer = id; return; }
+                  if (!on) return;
+                  for (int i = ctls.size() - 1; i >= 0; i--) {
+                      Ctl c = ctls.get(i);
+                      if (!c.visible || c.pointer != -1 || !hit(c, x, y, 0.06f)) continue;
+                      c.pointer = id;
+                      if (c.kind == K_STICK) {
+                          if (relCenter) { c.vx = x; c.vy = y; } else { c.vx = px(c); c.vy = py(c); }
+                          stickTo(c, x, y);
+                      } else if (c.kind == K_DPAD) { dpadFixed = false; dpadTo(c, x, y, true); }
+                      else { c.pressed = true; buzz(); }
+                      return;
+                  }
+              }
+
+              private void move(int id, float x, float y) {
+                  if (id == pillPointer) return;
+                  Ctl c = byPointer(id);
+                  if (c == null) return;
+                  if (c.kind == K_STICK) stickTo(c, x, y);
+                  else if (c.kind == K_DPAD) { if (dpadSlide) dpadTo(c, x, y, false); }
+                  else if (c.kind == K_BTN) {   // a finger sliding from one button to the next presses the next one
+                      if (hit(c, x, y, 0.12f)) return;
+                      c.pressed = false; c.pointer = -1;
+                      for (Ctl o : ctls) {
+                          if (o.kind == K_BTN && o.visible && o.pointer == -1 && hit(o, x, y, 0.02f)) { o.pointer = id; o.pressed = true; buzz(); break; }
+                      }
+                  }
+              }
+
+              private void up(int id, float x, float y) {
+                  if (id == pillPointer) { pillPointer = -1; if (pillBox.contains(x, y)) showSettings(); return; }
+                  Ctl c = byPointer(id);
+                  if (c == null) return;
+                  c.pointer = -1; c.pressed = false; c.dirs = 0; c.ax = c.ay = 0;
+              }
+
+              private void stickTo(Ctl c, float x, float y) {
+                  float r = base(c) / 2f, dx = x - c.vx, dy = y - c.vy, len = (float) Math.hypot(dx, dy);
+                  if (len > r) { dx *= r / len; dy *= r / len; }
+                  c.ax = dx / r; c.ay = dy / r;
+              }
+
+              private void dpadTo(Ctl c, float x, float y, boolean first) {
+                  float dx = x - px(c), dy = y - py(c), len = (float) Math.hypot(dx, dy), r = base(c) / 2f;
+                  int d = 0;
+                  if (len > 0.18f * r) {
+                      float nx = dx / len, ny = dy / len;
+                      if (nx > 0.38f) d |= 1 << BIT_RIGHT;
+                      if (nx < -0.38f) d |= 1 << BIT_LEFT;
+                      if (ny > 0.38f) d |= 1 << BIT_DOWN;
+                      if (ny < -0.38f) d |= 1 << BIT_UP;
+                  }
+                  if (d != 0 && c.dirs == 0) buzz();
+                  c.dirs = d;
+              }
+
+              private void buzz() { if (haptics) performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY); }
+
+              public void releaseAll() {
+                  for (Ctl c : ctls) { c.pointer = -1; c.pressed = false; c.dirs = 0; c.ax = c.ay = 0; }
+                  pillPointer = -1; barPointer = -1;
+                  push(true);
+                  postInvalidate();
+              }
+
+              private static int axis(float ax, float ay, boolean x, boolean flip) {
+                  float m = (float) Math.hypot(ax, ay);
+                  if (m < 0.10f) return 0;
+                  float s = Math.min(1f, (m - 0.10f) / 0.90f), v = (x ? ax : ay) / m * s;
+                  return (int) ((flip ? -v : v) * 32767f);
+              }
+
+              private void push(boolean force) {
+                  long b = 0;
+                  int lx = 0, ly = 0, rx = 0, ry = 0;
+                  for (Ctl c : ctls) {
+                      if (c.pressed && c.bit >= 0) b |= 1L << c.bit;
+                      if (c.kind == K_DPAD) b |= (long) c.dirs;
+                      if (c.kind == K_STICK) {
+                          if (c.id.equals("ls")) { lx = axis(c.ax, c.ay, true, false); ly = axis(c.ax, c.ay, false, true); }
+                          else { rx = axis(c.ax, c.ay, true, false); ry = axis(c.ax, c.ay, false, true); }
+                      }
+                  }
+                  if (!force && b == lastButtons && lx == lastLx && ly == lastLy && rx == lastRx && ry == lastRy) return;
+                  lastButtons = b; lastLx = lx; lastLy = ly; lastRx = rx; lastRy = ry;
+                  sink.pad(b, lx, ly, rx, ry);
+              }
+
+              // ---------------------------------------------------------------- edit mode (Eden: drag to move, tap for the size, snap to grid)
+              private boolean editTouch(MotionEvent e, int a) {
+                  int i = e.getActionIndex();
+                  float x = e.getX(i), y = e.getY(i);
+                  int id = e.getPointerId(i);
+                  if (a == MotionEvent.ACTION_DOWN || a == MotionEvent.ACTION_POINTER_DOWN) {
+                      if (barPointer == -1) {
+                          if (doneBox.contains(x, y)) { barPointer = id; edit = false; editCtl = null; saveSettings(); invalidate(); return true; }
+                          if (resetBox.contains(x, y)) { barPointer = id; resetLayout(); return true; }
+                      }
+                      if (editPointer == -1) {
+                          for (int k = ctls.size() - 1; k >= 0; k--) {
+                              Ctl c = ctls.get(k);
+                              if (hit(c, x, y, 0.1f)) {
+                                  editCtl = c; editPointer = id; editMoved = false;
+                                  editDx = x - px(c); editDy = y - py(c); editStartX = x; editStartY = y;
+                                  break;
+                              }
+                          }
+                          invalidate();
+                      }
+                  } else if (a == MotionEvent.ACTION_MOVE && editPointer != -1 && editCtl != null) {
+                      for (int k = 0; k < e.getPointerCount(); k++) {
+                          if (e.getPointerId(k) != editPointer) continue;
+                          float mx = e.getX(k), my = e.getY(k);
+                          if (!editMoved && Math.hypot(mx - editStartX, my - editStartY) > Theme.f(14)) editMoved = true;
+                          if (editMoved) {
+                              float cx = mx - editDx, cy = my - editDy;
+                              if (snap) { cx = Math.round(cx / grid) * (float) grid; cy = Math.round(cy / grid) * (float) grid; }
+                              editCtl.x = Math.max(0.01f, Math.min(0.99f, cx / getWidth()));
+                              editCtl.y = Math.max(0.01f, Math.min(0.99f, cy / getHeight()));
+                              invalidate();
+                          }
+                      }
+                  } else if (a == MotionEvent.ACTION_UP || a == MotionEvent.ACTION_POINTER_UP || a == MotionEvent.ACTION_CANCEL) {
+                      if (id == barPointer) barPointer = -1;
+                      else if (id == editPointer) {
+                          editPointer = -1;
+                          if (editCtl != null) {
+                              if (editMoved) saveSettings();
+                              else if (a != MotionEvent.ACTION_CANCEL) showControlDialog(editCtl);
+                          }
+                      }
+                  }
+                  return true;
+              }
+
+              // ---------------------------------------------------------------- settings panels (the app's own widgets)
+              private Dialog panelDialog(float widthDesign, boolean tall) {
+                  Theme.init(act);
+                  Rect b = act.getWindowManager().getCurrentWindowMetrics().getBounds();
+                  Theme.fit(b.width(), b.height());
+                  Dialog d = new Dialog(act);
+                  d.requestWindowFeature(Window.FEATURE_NO_TITLE);
+                  d.setCanceledOnTouchOutside(true);
+                  d.getWindow().setBackgroundDrawable(new ColorDrawable(Theme.alpha(Theme.INK, .0f)));
+                  return d;
+              }
+
+              private void closeDialog() { if (dialog != null) { try { dialog.dismiss(); } catch (RuntimeException ignored) { } dialog = null; } }
+
+              private interface Flag { boolean get(); void set(boolean v); }
+
+              private Widgets.Row toggleRow(String label, String hint, final Flag flag) {
+                  final Widgets.Row row = new Widgets.Row(act, label, hint, 26, 18);
+                  final Widgets.Toggle toggle = new Widgets.Toggle(act);
+                  toggle.set(flag.get());
+                  LinearLayout value = Widgets.row(act);
+                  final TextView state = Theme.text(act, flag.get() ? "On" : "Off", false, 22, Theme.TEXT2);
+                  value.addView(state, Widgets.margins(Widgets.size(-2, -2), 0, 0, 18, 0));
+                  value.addView(toggle, Widgets.size(58, 30));
+                  row.value(value);
+                  final Runnable flip = new Runnable() {
+                      @Override public void run() {
+                          flag.set(!flag.get()); toggle.set(flag.get()); state.setText(flag.get() ? "On" : "Off");
+                          saveSettings(); releaseAll(); invalidate();
+                      }
+                  };
+                  row.setOnClickListener(new View.OnClickListener() { @Override public void onClick(View v) { flip.run(); } });
+                  row.adjust(new Widgets.Adjust() { @Override public void adjust(int direction) { flip.run(); } });
+                  return row;
+              }
+
+              private Widgets.Row sliderRow(String label, String hint, int start, final Widgets.Slider.Listener change) {
+                  final Widgets.Row row = new Widgets.Row(act, label, hint, 26, 18);
+                  final Widgets.Slider[] holder = new Widgets.Slider[1];
+                  final int[] cur = {start};
+                  holder[0] = new Widgets.Slider(act, row, new Widgets.Slider.Listener() {
+                      @Override public void set(int value) { cur[0] = value; holder[0].set(value); change.set(value); }
+                  });
+                  holder[0].set(start);
+                  row.value(holder[0]);
+                  row.adjust(new Widgets.Adjust() {
+                      @Override public void adjust(int direction) {
+                          int n = Math.max(0, Math.min(100, cur[0] + 5 * direction)); cur[0] = n; holder[0].set(n); change.set(n);
+                      }
+                  });
+                  return row;
+              }
+
+              private Widgets.Row actionRow(String label, String hint, View.OnClickListener click) {
+                  Widgets.Row row = new Widgets.Row(act, label, hint, 26, 18);
+                  row.setOnClickListener(click);
+                  return row;
+              }
+
+              private void showSettings() {
+                  releaseAll();
+                  closeDialog();
+                  final Dialog d = panelDialog(820, true);
+                  Widgets.Panel panel = new Widgets.Panel(act, true, 40, 30);
+                  panel.addView(Theme.text(act, "On-screen controls", true, 32, Theme.TEXT));
+                  LinearLayout list = Widgets.column(act);
+                  list.addView(toggleRow("Show controller", "Draw the controls over the game", new Flag() {
+                      public boolean get() { return showOverlay; } public void set(boolean v) { showOverlay = v; } }), Widgets.rowParams(76, 6));
+                  list.addView(sliderRow("Scale", "Size of every control (default 33)", Math.round(scale / 1.5f), new Widgets.Slider.Listener() {
+                      @Override public void set(int value) { scale = Math.round(value * 1.5f); saveSettings(); invalidate(); } }), Widgets.rowParams(76, 6));
+                  list.addView(sliderRow("Opacity", "How solid the controls look (default 100)", opacity, new Widgets.Slider.Listener() {
+                      @Override public void set(int value) { opacity = value; saveSettings(); invalidate(); } }), Widgets.rowParams(76, 6));
+                  list.addView(toggleRow("Touch haptics", "A short buzz on every press", new Flag() {
+                      public boolean get() { return haptics; } public void set(boolean v) { haptics = v; } }), Widgets.rowParams(76, 6));
+                  list.addView(toggleRow("Relative stick center", "A stick starts where your thumb lands", new Flag() {
+                      public boolean get() { return relCenter; } public void set(boolean v) { relCenter = v; } }), Widgets.rowParams(76, 6));
+                  list.addView(toggleRow("D-pad slide", "Slide across the D-pad to change direction", new Flag() {
+                      public boolean get() { return dpadSlide; } public void set(boolean v) { dpadSlide = v; } }), Widgets.rowParams(76, 6));
+                  list.addView(toggleRow("Hide when a controller is used", "The controls hide while a gamepad is connected", new Flag() {
+                      public boolean get() { return hideOnPad; } public void set(boolean v) { hideOnPad = v; padChanged(); } }), Widgets.rowParams(76, 6));
+                  list.addView(toggleRow("Snap to grid", "Edit mode: controls jump to a " + grid + " px grid", new Flag() {
+                      public boolean get() { return snap; } public void set(boolean v) { snap = v; } }), Widgets.rowParams(76, 6));
+                  list.addView(actionRow("Toggle controls", "Choose which controls are shown", new View.OnClickListener() {
+                      @Override public void onClick(View v) { closeDialog(); showControlList(); } }), Widgets.rowParams(76, 6));
+                  list.addView(actionRow("Edit overlay", "Drag controls where you want them", new View.OnClickListener() {
+                      @Override public void onClick(View v) { closeDialog(); edit = true; editCtl = null; showOverlay = true; invalidate(); } }), Widgets.rowParams(76, 6));
+                  list.addView(actionRow("Reset overlay", "Back to Eden's default layout", new View.OnClickListener() {
+                      @Override public void onClick(View v) { resetLayout(); } }), Widgets.rowParams(76, 6));
+                  list.addView(actionRow("Close", "", new View.OnClickListener() {
+                      @Override public void onClick(View v) { closeDialog(); } }), Widgets.rowParams(76, 0));
+                  ScrollView scroll = new ScrollView(act);
+                  scroll.setVerticalScrollBarEnabled(false); scroll.setOverScrollMode(View.OVER_SCROLL_NEVER);
+                  scroll.addView(list);
+                  panel.addView(scroll, Widgets.margins(Widgets.size(-1, -2), 0, 14, 0, 0));
+                  d.setContentView(panel);
+                  dialog = d;
+                  d.show();
+                  Rect b = act.getWindowManager().getCurrentWindowMetrics().getBounds();
+                  d.getWindow().setLayout(Theme.u(820), Math.min((int) (b.height() * 0.94f), Theme.u(960)));
+              }
+
+              private void showControlList() {
+                  closeDialog();
+                  final Dialog d = panelDialog(760, true);
+                  Widgets.Panel panel = new Widgets.Panel(act, true, 40, 30);
+                  panel.addView(Theme.text(act, "Toggle controls", true, 32, Theme.TEXT));
+                  LinearLayout list = Widgets.column(act);
+                  for (final Ctl c : ctls) {
+                      list.addView(toggleRow(c.title, "", new Flag() {
+                          public boolean get() { return c.visible; } public void set(boolean v) { c.visible = v; } }), Widgets.rowParams(66, 4));
+                  }
+                  ScrollView scroll = new ScrollView(act);
+                  scroll.setVerticalScrollBarEnabled(false); scroll.setOverScrollMode(View.OVER_SCROLL_NEVER);
+                  scroll.addView(list);
+                  panel.addView(scroll, Widgets.margins(Widgets.size(-1, -2), 0, 14, 0, 14));
+                  panel.addView(actionRow("Done", "", new View.OnClickListener() {
+                      @Override public void onClick(View v) { closeDialog(); showSettings(); } }), Widgets.rowParams(76, 0));
+                  d.setContentView(panel);
+                  dialog = d;
+                  d.show();
+                  Rect b = act.getWindowManager().getCurrentWindowMetrics().getBounds();
+                  d.getWindow().setLayout(Theme.u(760), Math.min((int) (b.height() * 0.94f), Theme.u(960)));
+              }
+
+              /** Eden's per-control scale dialog: opened by tapping a control in edit mode. */
+              private void showControlDialog(final Ctl c) {
+                  closeDialog();
+                  final Dialog d = panelDialog(640, false);
+                  Widgets.Panel panel = new Widgets.Panel(act, true, 36, 28);
+                  panel.addView(Theme.text(act, c.title, true, 30, Theme.TEXT));
+                  int start = Math.round((c.ind - 0.5f) / 1.5f * 100f);
+                  panel.addView(sliderRow("Scale", "Only this control (default 33)", Math.max(0, Math.min(100, start)), new Widgets.Slider.Listener() {
+                      @Override public void set(int value) { c.ind = 0.5f + 1.5f * value / 100f; saveSettings(); invalidate(); } }),
+                          Widgets.margins(Widgets.rowParams(76, 6), 0, 14, 0, 6));
+                  panel.addView(toggleRow("Visible", "", new Flag() {
+                      public boolean get() { return c.visible; } public void set(boolean v) { c.visible = v; } }), Widgets.rowParams(76, 6));
+                  panel.addView(actionRow("Done", "", new View.OnClickListener() {
+                      @Override public void onClick(View v) { closeDialog(); } }), Widgets.rowParams(76, 0));
+                  d.setContentView(panel);
+                  dialog = d;
+                  d.show();
+                  d.getWindow().setLayout(Theme.u(640), -2);
+              }
+          }
+          JAVA_EOF
+          cat > touch/patch_touch.py <<'PY_EOF'
+          #!/usr/bin/env python3
+          """Adds Eden-style on-screen controls to TotK Native: TouchOverlay.java, the JNI hook and the glue.
+          usage: patch_touch.py <repo root> <TouchOverlay.java> [app id]"""
+          import pathlib, re, shutil, sys
+
+          root = pathlib.Path(sys.argv[1]); overlay = pathlib.Path(sys.argv[2])
+          app_id = sys.argv[3] if len(sys.argv) > 3 else ''
+          tot = root / 'games/totk'
+
+          def once(s, old, new, what):
+              n = s.count(old)
+              assert n == 1, f'{what}: anchor found {n} times (upstream code changed?)'
+              return s.replace(old, new)
+
+          def edit(path, steps):
+              s = path.read_text(encoding='utf-8')
+              for old, new, what in steps:
+                  s = once(s, old, new, f'{path.name}: {what}')
+              path.write_text(s, encoding='utf-8')
+
+          # 1. the overlay view
+          shutil.copy(overlay, tot / 'android/java/com/aure/totk/setup/TouchOverlay.java')
+
+          # 2. the game activity creates it and releases the controls when the game loses focus
+          edit(tot / 'android/java/com/aure/totk/TotkActivity.java', [
+              ('    private static native void nativeGameInputFocus(boolean top);\n',
+               '    private static native void nativeGameInputFocus(boolean top);\n'
+               '    private static native void nativeTouchPad(long buttons, int lx, int ly, int rx, int ry);\n'
+               '    private com.aure.totk.setup.TouchOverlay touch;\n', 'native declaration'),
+              ('        saves = SaveMirror.Watcher.start(this);\n',
+               '        saves = SaveMirror.Watcher.start(this);\n'
+               '        if (!isFinishing()) { touch = new com.aure.totk.setup.TouchOverlay(this, TotkActivity::nativeTouchPad); touch.show(); }\n', 'create overlay'),
+              ('    @Override protected void onPause() {\n        resumed = false;\n',
+               '    @Override protected void onPause() {\n        resumed = false;\n        if (touch != null) touch.releaseAll();\n', 'onPause'),
+              ('        super.onWindowFocusChanged(focused);\n',
+               '        super.onWindowFocusChanged(focused);\n        if (!focused && touch != null) touch.releaseAll();\n', 'focus loss'),
+          ])
+
+          # 3. native side: the touch state is merged into the gamepad state the game reads
+          edit(tot / 'runtime/frontend_android.c', [
+              ('static int32_t g_axes[4];\nstatic int g_pad_seen;\n',
+               'static int32_t g_axes[4];\nstatic int g_pad_seen;\n'
+               'static uint64_t g_touch_keys;   /* on-screen controls (TouchOverlay.java): buttons held; under g_pad_mu */\n'
+               'static int32_t g_touch_axes[4];\n', 'touch state'),
+              ('    g_keys = g_hat = g_trig = g_edges = 0; memset(g_axes, 0, sizeof g_axes); memset(&g_chord, 0, sizeof g_chord);\n',
+               '    g_keys = g_hat = g_trig = g_edges = 0; memset(g_axes, 0, sizeof g_axes); memset(&g_chord, 0, sizeof g_chord);\n'
+               '    g_touch_keys = 0; memset(g_touch_axes, 0, sizeof g_touch_axes);\n', 'clear'),
+              ('    out->buttons = g_keys | g_hat | g_trig | g_edges; g_edges = 0;',
+               '    out->buttons = g_keys | g_hat | g_trig | g_touch_keys | g_edges; g_edges = 0;', 'read buttons'),
+              ('    out->lx = g_axes[0]; out->ly = g_axes[1]; out->rx = g_axes[2]; out->ry = g_axes[3];\n',
+               '    out->lx = g_axes[0] ? g_axes[0] : g_touch_axes[0]; out->ly = g_axes[1] ? g_axes[1] : g_touch_axes[1];\n'
+               '    out->rx = g_axes[2] ? g_axes[2] : g_touch_axes[2]; out->ry = g_axes[3] ? g_axes[3] : g_touch_axes[3];\n', 'read axes'),
+              ('int runtime_front_request_close(void) {\n',
+               '/* TotkActivity.nativeTouchPad (Java UI thread): the on-screen controls. Bits are the SW_* numbers above; sticks are\n'
+               ' * -32767..32767 with up positive, already past their dead zone. */\n'
+               'void runtime_android_touch_pad(JNIEnv *env, jclass cls, jlong buttons, jint lx, jint ly, jint rx, jint ry) {\n'
+               '    (void)env; (void)cls;\n'
+               '    uint64_t b = (uint64_t)buttons & 0xffffull;\n'
+               '    pthread_mutex_lock(&g_pad_mu);\n'
+               '    g_edges |= b & ~g_touch_keys; g_touch_keys = b;\n'
+               '    g_touch_axes[0] = lx; g_touch_axes[1] = ly; g_touch_axes[2] = rx; g_touch_axes[3] = ry;\n'
+               '    g_pad_seen = 1;\n'
+               '    pthread_mutex_unlock(&g_pad_mu);\n'
+               '}\n'
+               'int runtime_front_request_close(void) {\n', 'JNI function'),
+          ])
+          edit(tot / 'runtime/companion_jni.c', [
+              ('void runtime_android_game_focus(JNIEnv *env, jclass cls, jboolean focused, jboolean single_display);\n',
+               'void runtime_android_game_focus(JNIEnv *env, jclass cls, jboolean focused, jboolean single_display);\n'
+               'void runtime_android_touch_pad(JNIEnv *env, jclass cls, jlong buttons, jint lx, jint ly, jint rx, jint ry);\n', 'prototype'),
+              ('            {"nativeGameInputFocus", "(Z)V", (void *)runtime_android_game_input_focus},\n',
+               '            {"nativeGameInputFocus", "(Z)V", (void *)runtime_android_game_input_focus},\n'
+               '            {"nativeTouchPad", "(JIIII)V", (void *)runtime_android_touch_pad},\n', 'registration'),
+          ])
+
+          # 4. optional: another app id, so this build installs next to the official one
+          if app_id and app_id != 'com.aure.totk':
+              assert re.fullmatch(r'[a-z][a-z0-9_]*(\.[a-z][a-z0-9_]*)+', app_id), 'bad app id'
+              edit(tot / 'android/apk/build_apk.py', [("PACKAGE = 'com.aure.totk'\n", f"PACKAGE = '{app_id}'\n", 'app id')])
+          print('touch controls patched in; app id:', app_id or 'com.aure.totk')
+          PY_EOF
+          python3 touch/patch_touch.py src touch/TouchOverlay.java "$APP_ID"
+          cd src && git diff --stat
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential cmake ninja-build clang lld zlib1g-dev pkg-config unzip
+          pip install cryptography==50.0.2 || pip install cryptography
+
+      - name: Android SDK and NDK
+        run: |
+          SDKM="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          yes | "$SDKM" --licenses > /dev/null || true
+          "$SDKM" "platforms;android-34" "build-tools;34.0.0" "ndk;28.2.13676358"
+          ls "$ANDROID_HOME/ndk"
+
+      - name: Turnip driver and shader translator (taken from the official release APK)
+        run: |
+          WANT=$(grep -o "TURNIP_SHA256 = '[0-9a-f]*'" src/games/totk/android/apk/audit_apk.py | grep -o "[0-9a-f]\{64\}")
+          echo "pinned sha256: $WANT"
+          mkdir -p rel drv
+          gh release download "$TAG" --repo "$UP" --pattern '*.apk' --dir rel
+          APK=$(ls rel/*.apk | head -1)
+          unzip -o -q "$APK" 'lib/arm64-v8a/*.so' -d rel/x
+          FOUND=
+          for f in rel/x/lib/arm64-v8a/*.so; do
+            h=$(sha256sum "$f" | cut -d' ' -f1)
+            echo "$h  $f"
+            if [ "$h" = "$WANT" ]; then cp "$f" drv/driver.so; FOUND=1; fi
+          done
+          [ -n "$FOUND" ] || { echo "The release APK holds no library with the pinned sha256, so the driver cannot be reused."; exit 1; }
+          cp rel/x/lib/arm64-v8a/libtotk_xlate.so drv/xlate.so
+
+      - name: Restore the signing key
+        uses: actions/cache@v4
+        with:
+          path: ~/totk-touch.pem
+          key: totk-touch-signing-key-v1
+
+      - name: Make the signing key (first run only)
+        run: |
+          if [ ! -s "$HOME/totk-touch.pem" ]; then
+            openssl req -x509 -newkey rsa:3072 -nodes -keyout "$HOME/k.pem" -out "$HOME/c.pem" -days 9000 -subj "/CN=TotK Native touch build"
+            cat "$HOME/k.pem" "$HOME/c.pem" > "$HOME/totk-touch.pem"
+            rm -f "$HOME/k.pem" "$HOME/c.pem"
+          fi
+
+      - name: Build the app
+        run: |
+          APPV=$(grep -o "APP_VERSION = '[^']*'" src/games/totk/android/build_release.py | grep -o "[0-9][0-9.]*")
+          mkdir -p out
+          python3 src/games/totk/android/build_release.py \
+            --ndk "$ANDROID_HOME/ndk/28.2.13676358" --android-sdk "$ANDROID_HOME" \
+            --turnip "$PWD/drv/driver.so" --translator "$PWD/drv/xlate.so" --key "$HOME/totk-touch.pem" \
+            --version-name "${APPV}-touch" --work "$PWD/work" -o "$PWD/out/totk-native-touch.apk" --jobs "$(nproc)"
+          ls -l out
+
+      - name: Upload the APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: totk-native-touch-apk
+          path: out/*.apk
+          if-no-files-found: error
