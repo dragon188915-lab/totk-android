@@ -1,0 +1,144 @@
+
+--- a/games/totk/android/gfx/vk_res.c
++++ b/games/totk/android/gfx/vk_res.c
+@@ -318,8 +318,102 @@
+     }
+     pthread_mutex_unlock(&g_tex_mu);
+ }
++
++/* Adaptive memory telemetry and maintenance */
++typedef struct {
++    uint64_t total, available, rss;
++} vk_mem_sample;
++
++static pthread_mutex_t g_mem_policy_mu = PTHREAD_MUTEX_INITIALIZER;
++static uint64_t g_mem_sample_ns, g_mem_log_ns, g_mem_window_ns;
++static uint64_t g_mem_maintenance_ns, g_mem_maintenance_until_ns;
++static uint64_t g_mem_window_rss;
++static int g_mem_pressure;
++
++static uint64_t meminfo_bytes(const char *path, const char *field) {
++    FILE *f = fopen(path, "r");
++    if (!f) return 0;
++    char line[256];
++    uint64_t result = 0;
++    size_t n = strlen(field);
++
++    while (fgets(line, sizeof line, f)) {
++        if (strncmp(line, field, n) || line[n] != ':')
++            continue;
++        unsigned long long kib = 0;
++        if (sscanf(line + n + 1, "%llu", &kib) == 1)
++            result = (uint64_t)kib * 1024ULL;
++        break;
++    }
++    fclose(f);
++    return result;
++}
++
++static vk_mem_sample vk_mem_sample_read(void) {
++    return (vk_mem_sample) {
++        .total = meminfo_bytes("/proc/meminfo", "MemTotal"),
++        .available = meminfo_bytes("/proc/meminfo", "MemAvailable"),
++        .rss = meminfo_bytes("/proc/self/status", "VmRSS"),
++    };
++}
++
++static uint64_t vk_mem_idle_grace(void) {
++    pthread_mutex_lock(&g_mem_policy_mu);
++    const uint64_t now = host_now_ns();
++
++    if (!g_mem_sample_ns ||
++        now - g_mem_sample_ns >= 5ULL * 1000000000ULL) {
++
++        vk_mem_sample s = vk_mem_sample_read();
++        g_mem_sample_ns = now;
++
++        /* Scheduled maintenance every five minutes */
++        if (!g_mem_maintenance_ns ||
++            now - g_mem_maintenance_ns >= 300ULL * 1000000000ULL) {
++            g_mem_maintenance_ns = now;
++            g_mem_maintenance_until_ns =
++                now + 30ULL * 1000000000ULL;
++        }
++
++        const uint64_t mib = 1024ULL * 1024ULL;
++
++        /* Memory pressure detection with hysteresis */
++        if (s.available && s.total) {
++            if (s.available < 768ULL * mib ||
++                s.available * 100ULL < s.total * 10ULL)
++                g_mem_pressure = 1;
++            else if (s.available > 1024ULL * mib &&
++                     s.available * 100ULL > s.total * 15ULL)
++                g_mem_pressure = 0;
++        }
++
++        /* Detect sustained process memory growth */
++        if (!g_mem_window_ns) {
++            g_mem_window_ns = now;
++            g_mem_window_rss = s.rss;
++        } else if (now - g_mem_window_ns >=
++                   300ULL * 1000000000ULL) {
++
++            if (s.rss > g_mem_window_rss + 256ULL * mib &&
++                s.available && s.available < 1536ULL * mib)
++                g_mem_pressure = 1;
++
++            g_mem_window_ns = now;
++            g_mem_window_rss = s.rss;
++        }
++
++        /* Memory telemetry */
++        if (!g_mem_log_ns ||
++            now - g_mem_log_ns >= 60ULL * 1000000000ULL) {
++
++            uint64_t v[8] = {0};
++            vk_res_mem(v);
++
++            LOGV("[memory] RAM available=%llu/%llu MiB "
++                 "RSS=%llu MiB GPU blocks=%llu MiB "
++                 "dedicated=%llu MiB used=%llu MiB "
++                 "retired=%llu pressure=%d",
++                (unsigned long long)(s.available / mib),
++                (unsigned long long)(s.total / mib),
++                (unsigned long long)(s.rss / mib),
++                (unsigned long long)(v[0] / mib),
++                (unsigned long long)(v[1] / mib),
++                (unsigned long long)(v[7] / mib),
++                (unsigned long long)v[2],
++                g_mem_pressure);
++
++            g_mem_log_ns = now;
++        }
++    }
++
++    const uint64_t grace =
++        (g_mem_pressure ||
++         now < g_mem_maintenance_until_ns) ? 300 : 600;
++
++    pthread_mutex_unlock(&g_mem_policy_mu);
++    return grace;
++}
++
+ void vk_res_sweep(void) {
+     uint64_t start = host_now_ns();
++    const uint64_t idle_grace = vk_mem_idle_grace();
+     pthread_mutex_lock(&g_tex_mu);
+@@ -337,12 +431,14 @@
+     }
+     wb_sweep_locked();
+     wb_age_locked();
+-    /* shared images nobody holds for a while */
++    /* Adaptive shared-image reclamation */
+     uint64_t sub = vk_submit_serial();
+     for (uint32_t i = 0; i < g_by_storage.cap; i++) {
+         vk_rec_service_check();
+         vk_img *im = g_by_storage.vals ? g_by_storage.vals[i] : NULL;
+-        if (!im || im->refs || im->wbrefs || sub - im->idle_sub < 600) continue;
++        if (!im || im->refs || im->wbrefs ||
++            sub - im->idle_sub < idle_grace)
++            continue;
+         texcopy_retire(im, "sweep");
+         stor_key k = im->k; nvn_hm_del(&g_by_storage, &k); retire_img(im); i--; g_stat_swept++;
+     }
