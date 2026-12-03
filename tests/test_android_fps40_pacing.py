@@ -68,7 +68,7 @@ static void present_timeline_invalidate_locked(void) { invalidations++; }
 '''
         source += section(frontend, 'static int64_t display_period_ns =', 'static unsigned present_pending;')
         source += section(frontend, '/* Lock-free producer clock publication.', '/* -1 leaves that lifecycle facet')
-        source += section(frontend, 'int runtime_android_present_clock(', 'int runtime_android_present_timeline_active(')
+        source += section(frontend, 'int runtime_android_present_clock(', 'int runtime_android_present_slack_active(')
         source += section(frontend, 'static void display_refresh(', 'static void display_frame_observe(')
         source += 'static void configure_slots(const char *slots) {\n' + section(
             frontend, '    int slot_mode = vk_present_slots_config(slots);', '    present_timeline_configure();') + '}\n'
@@ -85,6 +85,8 @@ static uint64_t fg_adaptive_first_slot(uint64_t callback, uint64_t refresh, uint
     (void)callback; (void)refresh; (void)time; assert(0); return 0;
 }
 '''
+        source += section(backend, '/* Lock-free reservation event publication.',
+                          '/* This snapshot never waits for a callback.')
         source += section(backend, 'static void pres_slot_reserve(', '/* Only admitted locked AHB pairs')
         source += r'''
 static pres_buf picture(double period) {
@@ -198,7 +200,7 @@ enum { MFX_OFF, MFX_HALF, MFX_30, MFX_MAX };
 typedef struct { int interval; } win_t;
 static int g_uncapped, g_paced_hz, g_hz = -1, g_display_mode;
 static int g_use_guest_ticks;
-static int g_uncapped_display_lock, g_uncapped_display_slots;
+static int g_uncapped_display_lock, g_uncapped_display_slots, g_uncapped_display_margin;
 static unsigned g_fps_auto_ticks;
 static uint64_t actual_refresh;
 static int mfx_enabled(void) { return MFX_OFF; }
