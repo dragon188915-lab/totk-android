@@ -10,6 +10,10 @@ on:
   workflow_dispatch:
 
 env:
+  APP_ID: com.aure.totk.touch      # same id as the installed touch app, so Android treats the new APK as an update
+  VERSION_NAME: 1.2.0-touch
+  VERSION_CODE: "10201"            # must be >= the installed one (10200)
+  EXPECTED_CERT_SHA256: "776B18FE47F93F8EE03898AF2644AA119BA0FABFE608C614BAD55336E5121630"   # certificate of the installed touch APK
   NDK_VERSION: 28.2.13676358
   TURNIP_WORK: ${{ github.workspace }}/.turnip-work
 
@@ -32,6 +36,11 @@ jobs:
             echo "no patch file in the repository root; building the tree as it is"
           fi
           grep -n "TOTK_VK_STAGING_AUTO" games/totk/android/gfx/nvn_vk.c | head -2 || echo "WARNING: adaptive staging code not found"
+
+      - name: Set the app id
+        run: |
+          sed -i "s/^PACKAGE = 'com.aure.totk'\$/PACKAGE = '${APP_ID}'/" games/totk/android/apk/build_apk.py
+          grep -n "^PACKAGE" games/totk/android/apk/build_apk.py
 
       - uses: actions/setup-python@v5
         with:
@@ -100,7 +109,26 @@ jobs:
             --turnip "$TURNIP_WORK/packages/release/driver.so" \
             --key "$KEY_FILE" --key-pass-env KEY_PASS \
             --android-sdk "$ANDROID_HOME" \
+            --version-name "$VERSION_NAME" --version-code "$VERSION_CODE" \
             -o "$GITHUB_WORKSPACE/totk-native.apk"
+
+      - name: Will this APK update the installed app?
+        run: |
+          pip install -q pyaxmlparser
+          python3 - <<'PY'
+          from pyaxmlparser import APK
+          a = APK("totk-native.apk")
+          print("package    :", a.package)
+          print("versionName:", a.version_name, " versionCode:", a.version_code)
+          PY
+          unzip -p totk-native.apk META-INF/CERT.RSA | openssl pkcs7 -inform DER -print_certs -out "$RUNNER_TEMP/c.pem"
+          FP=$(openssl x509 -in "$RUNNER_TEMP/c.pem" -noout -fingerprint -sha256 | cut -d= -f2 | tr -d ':')
+          echo "certificate: $FP"
+          if [ "$FP" = "$EXPECTED_CERT_SHA256" ]; then
+            echo "::notice::Same signing key as the installed touch app: installs as an UPDATE (keeps data)."
+          else
+            echo "::warning::Different signing key: Android will refuse to update the installed app (export saves, uninstall, install)."
+          fi
 
       - name: Checksum
         run: sha256sum totk-native.apk | tee totk-native.apk.sha256
