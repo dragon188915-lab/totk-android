@@ -1,0 +1,113 @@
+name: Build APK
+
+# Manual run: Actions tab -> "Build APK" -> Run workflow.
+# Secrets (Settings -> Secrets and variables -> Actions), both optional:
+#   SIGNING_KEY_B64   base64 of your release key (.p12/.pfx or PEM with key + certificate)
+#   SIGNING_KEY_PASS  its password (not needed for a PEM without a password)
+# Without SIGNING_KEY_B64 a throwaway key is generated: the APK installs, but Android will
+# not update an app signed with another key in place (export saves, uninstall, install).
+on:
+  workflow_dispatch:
+
+env:
+  NDK_VERSION: 28.2.13676358
+  TURNIP_WORK: ${{ github.workspace }}/.turnip-work
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Apply adaptive-staging-retention.patch (if present and not applied yet)
+        run: |
+          if [ -f adaptive-staging-retention.patch ]; then
+            if patch -p1 -R --dry-run -s < adaptive-staging-retention.patch >/dev/null 2>&1; then
+              echo "patch already applied"
+            else
+              patch -p1 < adaptive-staging-retention.patch
+            fi
+          else
+            echo "no patch file in the repository root; building the tree as it is"
+          fi
+          grep -n "TOTK_VK_STAGING_AUTO" games/totk/android/gfx/nvn_vk.c | head -2 || echo "WARNING: adaptive staging code not found"
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "10.0.x"
+
+      - name: Host packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends cmake ninja-build pkg-config make git bison flex m4 glslang-tools
+          pip install cryptography==50.0.2
+
+      - name: Android SDK and NDK r28
+        run: |
+          SDKM="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          yes | "$SDKM" --licenses >/dev/null || true
+          "$SDKM" --install "ndk;${NDK_VERSION}" "platforms;android-34" "build-tools;34.0.0"
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/${NDK_VERSION}" >> "$GITHUB_ENV"
+
+      - name: Cache Turnip build
+        id: turnip-cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.TURNIP_WORK }}/packages
+          key: turnip-${{ hashFiles('games/totk/android/turnip/**') }}-${{ env.NDK_VERSION }}
+
+      - name: Build the pinned Turnip driver
+        if: steps.turnip-cache.outputs.cache-hit != 'true'
+        run: |
+          TURNIP_VARIANTS=release games/totk/android/turnip/build.sh
+
+      - name: Check the Turnip hash
+        run: |
+          sha256sum "$TURNIP_WORK/packages/release/driver.so"
+          echo "expected 9b87afeb3d8d30c6a0ad5aab3e0703bc1500e0321e9f17a922106fa556389ec6"
+
+      - name: Signing key
+        env:
+          KEY_B64: ${{ secrets.SIGNING_KEY_B64 }}
+          KEY_PASS: ${{ secrets.SIGNING_KEY_PASS }}
+        run: |
+          if [ -n "$KEY_B64" ]; then
+            echo "$KEY_B64" | base64 -d > "$RUNNER_TEMP/release.key"
+            echo "KEY_FILE=$RUNNER_TEMP/release.key" >> "$GITHUB_ENV"
+            echo "KEY_PASS=$KEY_PASS" >> "$GITHUB_ENV"
+          else
+            echo "::warning::SIGNING_KEY_B64 not set: using a throwaway key"
+            openssl req -x509 -newkey rsa:3072 -nodes -keyout "$RUNNER_TEMP/k.pem" -out "$RUNNER_TEMP/c.pem" -days 365 -subj /CN=totk-test
+            cat "$RUNNER_TEMP/k.pem" "$RUNNER_TEMP/c.pem" > "$RUNNER_TEMP/release.key"
+            echo "KEY_FILE=$RUNNER_TEMP/release.key" >> "$GITHUB_ENV"
+            echo "KEY_PASS=" >> "$GITHUB_ENV"
+          fi
+
+      - name: Build the APK
+        run: |
+          python3 games/totk/android/build_release.py \
+            --ndk "$ANDROID_NDK_HOME" \
+            --turnip "$TURNIP_WORK/packages/release/driver.so" \
+            --key "$KEY_FILE" --key-pass-env KEY_PASS \
+            --android-sdk "$ANDROID_HOME" \
+            -o "$GITHUB_WORKSPACE/totk-native.apk"
+
+      - name: Checksum
+        run: sha256sum totk-native.apk | tee totk-native.apk.sha256
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: totk-native-apk
+          path: |
+            totk-native.apk
+            totk-native.apk.sha256
