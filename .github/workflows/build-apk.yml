@@ -59,22 +59,15 @@ jobs:
           "$SDKM" --install "ndk;${NDK_VERSION}" "platforms;android-34" "build-tools;34.0.0"
           echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/${NDK_VERSION}" >> "$GITHUB_ENV"
 
-      - name: Cache Turnip build
-        id: turnip-cache
-        uses: actions/cache@v4
-        with:
-          path: ${{ env.TURNIP_WORK }}/packages
-          key: turnip-${{ hashFiles('games/totk/android/turnip/**') }}-${{ env.NDK_VERSION }}
-
-      - name: Build the pinned Turnip driver
-        if: steps.turnip-cache.outputs.cache-hit != 'true'
+      - name: Get the pinned Turnip driver from the official 1.2.0 release
         run: |
-          TURNIP_VARIANTS=release games/totk/android/turnip/build.sh
-
-      - name: Check the Turnip hash
-        run: |
-          sha256sum "$TURNIP_WORK/packages/release/driver.so"
-          echo "expected 9b87afeb3d8d30c6a0ad5aab3e0703bc1500e0321e9f17a922106fa556389ec6"
+          set -euo pipefail
+          mkdir -p "$TURNIP_WORK/packages/release" "$RUNNER_TEMP/rel"
+          curl -fL --retry 3 -o "$RUNNER_TEMP/rel/TotK-Native-1.2.0.apk" \
+            https://github.com/AurelioB/totk-android/releases/download/v1.2.0/TotK-Native-1.2.0.apk
+          echo "987a91adbdfcda15a64b5f93509b303484fc5d0d3f5a22c6d2bccdc08afb9ff3  $RUNNER_TEMP/rel/TotK-Native-1.2.0.apk" | sha256sum -c -
+          unzip -p "$RUNNER_TEMP/rel/TotK-Native-1.2.0.apk" lib/arm64-v8a/libtotk_turnip.so > "$TURNIP_WORK/packages/release/driver.so"
+          echo "9b87afeb3d8d30c6a0ad5aab3e0703bc1500e0321e9f17a922106fa556389ec6  $TURNIP_WORK/packages/release/driver.so" | sha256sum -c -
 
       - name: Signing key
         env:
